@@ -343,6 +343,10 @@ fn parse_compile_args(args: &[String], start: usize) -> Result<CompileOpts, Stri
             "--report" => {
                 report = true;
             }
+            "-O0" | "-O1" | "-O2" => {
+                let lvl = args[idx].as_bytes()[2] - b'0';
+                codegen::mid::OPT_LEVEL.store(lvl, std::sync::atomic::Ordering::Relaxed);
+            }
             "--emit" => {
                 idx += 1;
                 emit = match args.get(idx).map(String::as_str) {

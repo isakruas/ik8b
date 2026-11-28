@@ -494,7 +494,12 @@ impl<'a> Lower<'a> {
             } => self.lower_switch(expr, cases, default.as_deref()),
             Stmt::Return { val } => {
                 let rv = match val {
-                    Some(e) => Some(self.lower_expr(e, Some(self.ret_ty))?),
+                    Some(e) => {
+                        // Convert to the declared return type (a narrower value is
+                        // sign- or zero-extended according to its own type).
+                        let v = self.lower_expr(e, Some(self.ret_ty))?;
+                        if matches!(self.ret_ty, IrType::Void) { Some(v) } else { Some(self.coerce_to(v, self.ret_ty)) }
+                    }
                     None => self.ret_ty_default(),
                 };
                 self.b.ret(rv);

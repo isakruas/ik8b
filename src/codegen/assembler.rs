@@ -257,8 +257,10 @@ pub fn resolve_labels_for(
     flash_words: u32,
 ) -> Result<Vec<u16>, String> {
     let wrap_relative = flash_words > 0 && flash_words <= 4096;
-    let optimized_instructions = peephole_optimize(instructions);
-    let instructions = &optimized_instructions;
+    // Peephole work happens in the backend, where liveness and skip instructions are
+    // known. Rewriting adjacent opcodes here is unsafe: an instruction that follows a
+    // skip (SBRC/SBIS/CPSE) must not be deleted or merged, and a store followed by a
+    // load of the same I/O address is not a no-op on real hardware.
     let n = instructions.len();
 
     // Branch relaxation: RJMP/RCALL encode a 12-bit signed relative offset (±2K words).

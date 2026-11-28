@@ -229,11 +229,7 @@ impl CodeGenerator {
         // Lower only the reachable functions (type inference still has full context via
         // ProgramInfo, which is built from the whole AST), then optimize each.
         let lowered = build_ast::lower_program(&ast, &reachable, &mut self.warnings)?;
-        let mut ir_funcs: HashMap<String, function::IrFunction> = HashMap::new();
-        for f in lowered {
-            let name = f.name.clone();
-            ir_funcs.insert(name, mid::run(f, 2));
-        }
+        let ir_funcs: HashMap<String, function::IrFunction> = mid::run_program(lowered);
 
         // Allocate RAM string literals (`$str:`) in SRAM (initialized by @main at startup),
         // and collect flash-resident strings (`$fstr:`) for emission into the flash image
@@ -271,7 +267,7 @@ impl CodeGenerator {
         }
         for node in &ast {
             if let ASTNode::Func { name, .. } = node {
-                if name != "@main" && reachable.contains(name) {
+                if name != "@main" && reachable.contains(name) && ir_funcs.contains_key(name) {
                     order.push((name.clone(), false));
                 }
             }

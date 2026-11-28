@@ -26,7 +26,7 @@ mod function;
 mod builder;
 mod build_ast;
 mod opt;
-mod mid;
+pub mod mid;
 mod mopt;
 mod print;
 mod mir;
@@ -68,10 +68,13 @@ pub fn emit_ir_text(ast: &[ASTNode]) -> Result<String, String> {
     };
     let funcs = build_ast::lower_program(ast, &wanted, &mut Vec::new())?;
     let mut s = String::new();
-    for f in funcs {
-        let f = mid::run(f, 2);
-        s.push_str(&print::print_function(&f));
-        s.push('\n');
+    let names: Vec<String> = funcs.iter().map(|f| f.name.clone()).collect();
+    let done = mid::run_program(funcs);
+    for n in &names {
+        if let Some(f) = done.get(n) {
+            s.push_str(&print::print_function(f));
+            s.push('\n');
+        }
     }
     Ok(s)
 }

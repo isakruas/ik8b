@@ -483,7 +483,7 @@ fn layout(mf: &mut MFunc) {
         }
         // Two-way branches whose arms coincide.
         for b in blocks.iter_mut() {
-            if let Some(MI::Br { t, f, .. }) = b.insts.last() {
+            if let Some(MI::Br { t, f, .. }) | Some(MI::BrSkip { t, f, .. }) = b.insts.last() {
                 if t == f {
                     let t = *t;
                     *b.insts.last_mut().unwrap() = MI::Jmp(t);
@@ -743,6 +743,7 @@ fn finalize_branches(mf: &mut MFunc) {
                     out.push(MI::Jmp(*t));
                 }
             }
+            MI::Br { t, f, .. } if same_pos(i, *t) && same_pos(i, *f) => {}
             MI::Br { cc, t, f } => {
                 if same_pos(i, *f) {
                     out.push(MI::BrIf(*cc, *t));
@@ -753,6 +754,7 @@ fn finalize_branches(mf: &mut MFunc) {
                     out.push(MI::Jmp(*f));
                 }
             }
+            MI::BrSkip { t, f, .. } if same_pos(i, *t) && same_pos(i, *f) => {}
             MI::BrSkip { skip, t, f } => {
                 if same_pos(i, *t) {
                     // Skip the jump to f when the condition holds.

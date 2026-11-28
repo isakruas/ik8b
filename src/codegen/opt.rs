@@ -437,13 +437,18 @@ fn const_of(v: Value, g: &IrFunction) -> Option<i64> {
 fn try_fold(data: &InstData, ty: IrType, g: &IrFunction) -> Option<i64> {
     match data {
         InstData::Binary { op, lhs, rhs } => {
-            let l = const_of(*lhs, g)?;
-            let r = const_of(*rhs, g)?;
+            // Constants are stored as written; bring each operand into its own
+            // type's range first so signed division, shifts and compares see the
+            // value the hardware would.
+            let l = fit(const_of(*lhs, g)?, g.value_type(*lhs));
+            let r = fit(const_of(*rhs, g)?, g.value_type(*rhs));
+            // The operation runs in the result type (operands are reinterpreted).
+            let (l, r) = if matches!(op, BinOp::Shl | BinOp::Shr) { (fit(l, ty), r) } else { (fit(l, ty), fit(r, ty)) };
             let res = fold_binary(*op, l, r, ty)?;
             Some(fit(res, ty))
         }
         InstData::Unary { op, arg } => {
-            let x = const_of(*arg, g)?;
+            let x = fit(const_of(*arg, g)?, g.value_type(*arg));
             let res = match op {
                 UnOp::Neg => x.wrapping_neg(),
                 UnOp::Bnot => !x,
@@ -458,9 +463,9 @@ fn try_fold(data: &InstData, ty: IrType, g: &IrFunction) -> Option<i64> {
             Some(fit(res, ty))
         }
         InstData::Icmp { cond, lhs, rhs } => {
-            let l = const_of(*lhs, g)?;
-            let r = const_of(*rhs, g)?;
             let lt = g.value_type(*lhs);
+            let l = fit(const_of(*lhs, g)?, lt);
+            let r = fit(const_of(*rhs, g)?, lt);
             let res = fold_icmp(*cond, l, r, lt);
             Some(if res { 1 } else { 0 })
         }

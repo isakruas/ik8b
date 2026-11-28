@@ -78,6 +78,11 @@ fn is_unsigned(ty: IrType) -> bool {
     matches!(ty, IrType::Int { signed: false, frac: 0, .. } | IrType::Ptr { .. } | IrType::Bool)
 }
 
+/// True when a value of type `b` can replace a value of type `a` everywhere.
+fn compatible(a: IrType, b: IrType) -> bool {
+    a == b || (is_plain(a) && is_plain(b) && a.width() == b.width() && is_unsigned(a) && is_unsigned(b))
+}
+
 fn is_w16(ty: IrType) -> bool {
     is_plain(ty) && ty.width() == Width::W16
 }
@@ -843,12 +848,18 @@ pub fn instcombine(f: &mut IrFunction) -> bool {
                     changed = true;
                 }
                 Action::Alias(w) => {
-                    if let Some(r) = f.inst_result(i) {
-                        if r != w {
-                            alias.insert(r, w);
+                    // A value may only stand in for another of an interchangeable
+                    // type: signedness decides how later compares/shifts/divides
+                    // of it are selected.
+                    match f.inst_result(i) {
+                        Some(r) if compatible(f.value_type(r), f.value_type(w)) => {
+                            if r != w {
+                                alias.insert(r, w);
+                            }
+                            changed = true;
                         }
+                        _ => new.push(i),
                     }
-                    changed = true;
                 }
             }
         }
@@ -1377,7 +1388,7 @@ fn optimize_ivs(f: &mut IrFunction, r: &Rot) {
         for &m in members {
             let c = &cands[m];
             let delta = c.a.c - cmin;
-            if delta == 0 {
+            if delta == 0 && compatible(f.value_type(c.v), qty) {
                 alias.insert(c.v, q);
             } else {
                 let b = defb[&c.v];
@@ -1856,15 +1867,29 @@ fn check(f: &IrFunction, stage: &str) {
     }
 }
 
-/// Optimizes one function. `level` 0 keeps only the basic cleanup.
-pub fn run(f: IrFunction, level: u8) -> IrFunction {
+/// Global optimization level (`-O0` .. `-O2`); 2 by default.
+pub static OPT_LEVEL: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(2);
+
+fn opt_level() -> u8 {
+    OPT_LEVEL.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Scalar cleanup (levels 1 and up).
+fn prepare(f: IrFunction, level: u8) -> IrFunction {
     let mut f = opt::optimize(f);
     if level == 0 {
         return f;
     }
     f = cleanup(f);
     check(&f, "cleanup");
+    f
+}
 
+/// Loop optimizer and late placement passes (level 2).
+fn finish(mut f: IrFunction, level: u8) -> IrFunction {
+    if level < 2 {
+        return f;
+    }
     let rots = rotate_loops(&mut f);
     check(&f, "rotate");
     for r in &rots {
@@ -1893,4 +1918,273 @@ pub fn run(f: IrFunction, level: u8) -> IrFunction {
         check(&f, "hoist-consts");
     }
     f
+}
+
+/// Optimizes one function in isolation.
+pub fn run(f: IrFunction, level: u8) -> IrFunction {
+    let level = level.min(opt_level());
+    finish(prepare(f, level), level)
+}
+
+// ----------------------------------------------------------------------------------
+// Whole-program driver: inlining
+// ----------------------------------------------------------------------------------
+
+fn callees_of(f: &IrFunction, known: &dyn Fn(&str) -> bool) -> Vec<(Block, Inst, String)> {
+    let mut out = Vec::new();
+    for b in f.blocks() {
+        for &i in f.block_insts(b) {
+            if let InstData::Call { callee, .. } = f.inst_data(i) {
+                if known(callee) {
+                    out.push((b, i, callee.clone()));
+                }
+            }
+        }
+    }
+    out
+}
+
+fn inline_cost(f: &IrFunction) -> usize {
+    let mut n = 0;
+    for b in f.blocks() {
+        for &i in f.block_insts(b) {
+            match f.inst_data(i) {
+                InstData::Iconst(_) | InstData::StackAddr(_) | InstData::SymbolAddr(_) | InstData::Cast { .. }
+                | InstData::Jump { .. } | InstData::Return { .. } => {}
+                InstData::Call { .. } | InstData::CallIndirect { .. } => n += 4,
+                _ => n += 1,
+            }
+        }
+    }
+    n
+}
+
+/// Replaces the call `call_inst` (in block `b` of `f`) by the body of `g`.
+fn inline_call(f: &mut IrFunction, b: Block, call_inst: Inst, g: &IrFunction) {
+    let args = match f.inst_data(call_inst) {
+        InstData::Call { args, .. } => args.clone(),
+        _ => unreachable!(),
+    };
+    let slot_base = f.import_stack_slots(g);
+    let gcfg = Cfg::new(g);
+
+    // Continuation: everything after the call moves to a new block.
+    let insts = f.block_insts(b).to_vec();
+    let pos = insts.iter().position(|&i| i == call_inst).unwrap();
+    let cont = f.new_block();
+    *f.block_insts_mut(cont) = insts[pos + 1..].to_vec();
+    f.block_insts_mut(b).truncate(pos);
+    let result = f.inst_result(call_inst);
+    let cont_param = result.map(|r| {
+        let ty = f.value_type(r);
+        f.append_block_param(cont, ty)
+    });
+
+    // Clone the callee's blocks (parameters keep their declared types, so an
+    // argument of a different signedness is still seen as the callee declared it).
+    let mut bmap: HashMap<Block, Block> = HashMap::new();
+    let mut vmap: HashMap<Value, Value> = HashMap::new();
+    for &gb in &gcfg.rpo {
+        let nb = f.new_block();
+        bmap.insert(gb, nb);
+        for &p in g.block_params(gb) {
+            let np = f.append_block_param(nb, g.value_type(p));
+            vmap.insert(p, np);
+        }
+    }
+    for &gb in &gcfg.rpo {
+        let nb = bmap[&gb];
+        for &gi in g.block_insts(gb) {
+            let mut d = g.inst_data(gi).clone();
+            d.for_each_arg_mut(|v| *v = vmap[v]);
+            let d = match d {
+                InstData::StackAddr(s) => InstData::StackAddr(super::function::StackSlot(s.0 + slot_base)),
+                InstData::LoadSlot { slot } => InstData::LoadSlot { slot: super::function::StackSlot(slot.0 + slot_base) },
+                InstData::StoreSlot { slot, val } => {
+                    InstData::StoreSlot { slot: super::function::StackSlot(slot.0 + slot_base), val }
+                }
+                InstData::Jump { target, args } => InstData::Jump { target: bmap[&target], args },
+                InstData::Branch { cond, then_blk, then_args, else_blk, else_args } => InstData::Branch {
+                    cond,
+                    then_blk: bmap[&then_blk],
+                    then_args,
+                    else_blk: bmap[&else_blk],
+                    else_args,
+                },
+                InstData::Return { val } => {
+                    let mut a = Vec::new();
+                    if let Some(cp) = cont_param {
+                        let ty = f.value_type(cp);
+                        let v = match val {
+                            Some(v) if f.value_type(v).width() == ty.width() => v,
+                            Some(v) => {
+                                // Width mismatch (should not happen): convert explicitly.
+                                let vt = f.value_type(v);
+                                let op = if vt.width() == Width::W16 {
+                                    CastOp::Trunc
+                                } else if vt.is_signed() {
+                                    CastOp::Sext
+                                } else {
+                                    CastOp::Zext
+                                };
+                                f.append_inst(nb, InstData::Cast { op, arg: v }, ty).unwrap()
+                            }
+                            None => f.append_inst(nb, InstData::Iconst(0), ty).unwrap(),
+                        };
+                        a.push(v);
+                    }
+                    InstData::Jump { target: cont, args: a }
+                }
+                other => other,
+            };
+            let ty = g.inst_result(gi).map(|v| g.value_type(v)).unwrap_or(IrType::Void);
+            if let (Some(old), Some(new)) = (g.inst_result(gi), f.append_inst(nb, d, ty)) {
+                vmap.insert(old, new);
+            }
+        }
+    }
+    f.append_inst(b, InstData::Jump { target: bmap[&g.entry], args }, IrType::Void);
+    if let (Some(r), Some(cp)) = (result, cont_param) {
+        let mut alias = HashMap::new();
+        alias.insert(r, cp);
+        replace_uses(f, &alias);
+    }
+}
+
+/// Optimizes a whole program: per-function cleanup, bottom-up inlining, then the
+/// loop optimizer on what remains. Functions that end up with no callers are dropped.
+pub fn run_program(funcs: Vec<IrFunction>) -> HashMap<String, IrFunction> {
+    let level = opt_level();
+    let mut map: HashMap<String, IrFunction> = HashMap::new();
+    let mut names: Vec<String> = Vec::new();
+    for f in funcs {
+        names.push(f.name.clone());
+        map.insert(f.name.clone(), prepare(f, level));
+    }
+    if level >= 2 {
+        inline_program(&mut map, &names);
+    }
+    let mut out = HashMap::new();
+    for n in &names {
+        if let Some(f) = map.remove(n) {
+            out.insert(n.clone(), finish(f, level));
+        }
+    }
+    out
+}
+
+fn inline_program(map: &mut HashMap<String, IrFunction>, names: &[String]) {
+    let known: HashSet<String> = names.iter().cloned().collect();
+    let is_known = |n: &str| known.contains(n);
+
+    // Call graph facts.
+    let mut calls: HashMap<String, Vec<String>> = HashMap::new();
+    let mut sites: HashMap<String, usize> = HashMap::new();
+    let mut pinned: HashSet<String> = HashSet::new();
+    for n in names {
+        let f = &map[n];
+        let cs = callees_of(f, &is_known);
+        for (_, _, c) in &cs {
+            *sites.entry(c.clone()).or_insert(0) += 1;
+        }
+        calls.insert(n.clone(), cs.into_iter().map(|c| c.2).collect());
+        for b in f.blocks() {
+            for &i in f.block_insts(b) {
+                if let InstData::SymbolAddr(s) = f.inst_data(i) {
+                    if known.contains(s) {
+                        pinned.insert(s.clone());
+                    }
+                }
+            }
+        }
+        if n == "@main" || n.starts_with("__isr_") || !known.contains("@main") {
+            pinned.insert(n.clone());
+        }
+    }
+    // Recursive functions (any cycle through the function) are never inlined.
+    let reaches_self = |start: &str| -> bool {
+        let mut seen: HashSet<&str> = HashSet::new();
+        let mut work: Vec<&str> = calls[start].iter().map(|s| s.as_str()).collect();
+        while let Some(x) = work.pop() {
+            if x == start {
+                return true;
+            }
+            if seen.insert(x) {
+                work.extend(calls[x].iter().map(|s| s.as_str()));
+            }
+        }
+        false
+    };
+    let recursive: HashSet<String> = names.iter().filter(|n| reaches_self(n)).cloned().collect();
+
+    // Callee-first order.
+    let mut order: Vec<String> = Vec::new();
+    let mut state: HashMap<&str, u8> = HashMap::new();
+    for n in names {
+        let mut stack: Vec<(&str, usize)> = vec![(n.as_str(), 0)];
+        if state.contains_key(n.as_str()) {
+            continue;
+        }
+        state.insert(n.as_str(), 1);
+        while let Some((x, k)) = stack.pop() {
+            if k < calls[x].len() {
+                stack.push((x, k + 1));
+                let c = calls[x][k].as_str();
+                if !state.contains_key(c) {
+                    state.insert(c, 1);
+                    stack.push((c, 0));
+                }
+            } else {
+                order.push(x.to_string());
+            }
+        }
+    }
+
+    let mut inlined_everywhere: HashSet<String> = HashSet::new();
+    for n in &order {
+        let mut f = map.remove(n).unwrap();
+        let mut budget = 64;
+        loop {
+            let mut did = false;
+            for (b, i, c) in callees_of(&f, &is_known) {
+                if c == *n || recursive.contains(&c) || c == "@main" || c.starts_with("__isr_") {
+                    continue;
+                }
+                let g = &map[&c];
+                let single = sites.get(&c).copied().unwrap_or(0) == 1 && !pinned.contains(&c);
+                let small = inline_cost(g) <= 6;
+                if !(single || small) || f.num_insts() > 6000 {
+                    continue;
+                }
+                inline_call(&mut f, b, i, g);
+                if !pinned.contains(&c) {
+                    inlined_everywhere.insert(c.clone());
+                }
+                did = true;
+                break;
+            }
+            budget -= 1;
+            if !did || budget == 0 {
+                break;
+            }
+        }
+        check(&f, "inline");
+        let f = cleanup(f);
+        map.insert(n.clone(), f);
+    }
+    // Keep what is still reachable from the roots through the remaining calls.
+    let _ = inlined_everywhere;
+    let mut live: HashSet<String> = HashSet::new();
+    let mut work: Vec<String> = pinned.iter().cloned().collect();
+    while let Some(x) = work.pop() {
+        if !live.insert(x.clone()) {
+            continue;
+        }
+        if let Some(f) = map.get(&x) {
+            for (_, _, c) in callees_of(f, &is_known) {
+                work.push(c);
+            }
+        }
+    }
+    map.retain(|n, _| live.contains(n));
 }
