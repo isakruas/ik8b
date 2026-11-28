@@ -613,14 +613,40 @@ pub fn allocate(mf: &mut MFunc, env: &mut AllocEnv) -> Result<Allocation, String
         // Spill whole coalesced groups.
         let mut groups: Vec<Vec<Unit>> = Vec::new();
         for &r in &to_spill {
-            let members: Vec<Unit> = nodes[r as usize].members.iter().map(|&m| FIRST_VREG + m).collect();
+            let mut members: Vec<Unit> = nodes[r as usize].members.iter().map(|&m| FIRST_VREG + m).collect();
             if members.iter().any(|m| pinned.contains(m)) {
-                return Err(format!(
-                    "backend: register allocation failed in {} (a spill temporary could not be colored)",
-                    mf.name
-                ));
+                // The temporary itself cannot go to memory; evict the cheapest
+                // ordinary value that competes with it instead.
+                let mut best: Option<(f64, u32)> = None;
+                for &t in &nodes[r as usize].adj {
+                    let t = find(&nodes, t);
+                    let nd = &nodes[t as usize];
+                    let spillable = !nd.members.is_empty()
+                        && !nd.members.iter().any(|&m| pinned.contains(&(FIRST_VREG + m)));
+                    if spillable && best.map_or(true, |(c, _)| nd.cost < c) {
+                        best = Some((nd.cost, t));
+                    }
+                }
+                match best {
+                    Some((_, t)) => {
+                        members = nodes[t as usize].members.iter().map(|&m| FIRST_VREG + m).collect();
+                    }
+                    None => {
+                        if std::env::var("IK8B_DEBUG_RA").is_ok() {
+                            eprintln!("RA fail node {} kind {:?} allowed {:x} members {:?}", r, nodes[r as usize].kind, nodes[r as usize].allowed, nodes[r as usize].members);
+                            for &t in &nodes[r as usize].adj { let t = find(&nodes, t); let nd=&nodes[t as usize]; eprintln!("  adj {} kind {:?} allowed {:x} members {:?}", t, nd.kind, nd.allowed, nd.members); }
+                            for (i, m) in mf.insts.iter().enumerate() { eprintln!("{:4} {:?}", i, m); }
+                        }
+                        return Err(format!(
+                            "backend: register allocation failed in {} (a spill temporary could not be colored)",
+                            mf.name
+                        ));
+                    }
+                }
             }
-            groups.push(members);
+            if !groups.contains(&members) {
+                groups.push(members);
+            }
         }
         spill(mf, env, &groups, &mut pinned, &mut slot_of);
     }
@@ -713,7 +739,9 @@ fn color_graph(nodes: &mut Vec<Node>, dirty_in: u32, to_spill: &mut Vec<u32>) ->
             };
             let same_class = nodes[a as usize].allowed == nodes[b as usize].allowed;
             let ok = sig < k || (same_class && (george(a, b, nodes) || george(b, a, nodes)));
-            if !ok {
+            // A spill temporary must stay tiny: merging it with an ordinary value
+            // would make that whole value unspillable.
+            if !ok || nodes[a as usize].pinned != nodes[b as usize].pinned {
                 continue;
             }
             // Merge b into a.
@@ -920,6 +948,80 @@ fn spill(
                 (Some(a), Some(b)) => a != b,
                 _ => true,
             });
+        }
+        // Parallel copies get dedicated handling: going through one pinned
+        // temporary per spilled operand would keep them all alive at once,
+        // which small register files cannot afford. Stores read the source
+        // registers before the copy, loads fill the destinations after it.
+        if let MI::ParCopy(moves) = &inst {
+            if moves.iter().any(|(d, s)| group_of.contains_key(d) || group_of.contains_key(s)) {
+                let written: HashSet<usize> = moves.iter().filter_map(|(d, _)| group_of.get(d).copied()).collect();
+                let mut pre_load: Vec<MI> = Vec::new();
+                let mut pre_store: Vec<MI> = Vec::new();
+                let mut post: Vec<MI> = Vec::new();
+                let mut keep: Vec<(Unit, Unit)> = Vec::new();
+                let load_into = |mf: &mut MFunc, pinned: &mut HashSet<Unit>, out: &mut Vec<MI>, gi: usize, t: Unit, n: usize| {
+                    match &remat[gi] {
+                        Some(RematSrc::Const(k)) => {
+                            for i in 0..n {
+                                let byte = (*k >> (8 * i)) as u8;
+                                match (byte, env.feat.zero()) {
+                                    (0, Some(z)) => out.push(MI::mov(B(t, i == 1), B::r(z))),
+                                    _ => out.push(MI::ldi(B(t, i == 1), byte)),
+                                }
+                            }
+                        }
+                        Some(RematSrc::Label { sym, byte }) => {
+                            out.push(MI::LabelAddr { d: t, sym: sym.clone(), byte: *byte });
+                        }
+                        None => {
+                            for i in 0..n {
+                                slot_access(mf, env.feat, pinned, out, slots[gi].unwrap(), i as u16, B(t, i == 1), true);
+                            }
+                        }
+                    }
+                };
+                for &(d, sr) in moves.iter() {
+                    match (group_of.get(&d).copied(), group_of.get(&sr).copied()) {
+                        (None, None) => keep.push((d, sr)),
+                        (Some(gd), None) => {
+                            let n = if mf.kind(d) == Kind::Word { 2 } else { 1 };
+                            for i in 0..n {
+                                slot_access(mf, env.feat, pinned, &mut pre_store, slots[gd].unwrap(), i as u16, B(sr, i == 1), false);
+                            }
+                        }
+                        (None, Some(gs)) => {
+                            let kind = mf.kind(sr);
+                            let n = if kind == Kind::Word { 2 } else { 1 };
+                            if written.contains(&gs) {
+                                let t = mf.new_unit(kind);
+                                pinned.insert(t);
+                                load_into(mf, pinned, &mut pre_load, gs, t, n);
+                                keep.push((d, t));
+                            } else {
+                                load_into(mf, pinned, &mut post, gs, d, n);
+                            }
+                        }
+                        (Some(gd), Some(gs)) => {
+                            let kind = mf.kind(sr);
+                            let n = if kind == Kind::Word { 2 } else { 1 };
+                            let t = mf.new_unit(kind);
+                            pinned.insert(t);
+                            load_into(mf, pinned, &mut pre_load, gs, t, n);
+                            for i in 0..n {
+                                slot_access(mf, env.feat, pinned, &mut pre_store, slots[gd].unwrap(), i as u16, B(t, i == 1), false);
+                            }
+                        }
+                    }
+                }
+                out.extend(pre_load);
+                out.extend(pre_store);
+                if !keep.is_empty() {
+                    out.push(MI::ParCopy(keep));
+                }
+                out.extend(post);
+                continue;
+            }
         }
         // Which spilled units does it touch, and how?
         let mut touched: Vec<(Unit, [bool; 2], [bool; 2])> = Vec::new(); // (unit, use bytes, def bytes)

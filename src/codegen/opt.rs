@@ -108,8 +108,17 @@ fn compute_aliases(f: &IrFunction, _consts: &HashMap<u32, i64>) -> HashMap<u32, 
                 }
                 if trivial {
                     if let Some(u) = unique {
-                        alias.insert(p.0, u);
-                        changed = true;
+                        // A parameter carries its variable's declared type. It may
+                        // only dissolve into a value that later compares, shifts
+                        // and divides the same way (same width and signedness).
+                        let (tp, tu) = (f.value_type(p), f.value_type(u));
+                        let unsigned = |t: IrType| {
+                            matches!(t, IrType::Int { signed: false, frac: 0, .. } | IrType::Ptr { .. })
+                        };
+                        if tp == tu || (unsigned(tp) && unsigned(tu) && tp.width() == tu.width()) {
+                            alias.insert(p.0, u);
+                            changed = true;
+                        }
                     }
                 }
             }

@@ -1875,6 +1875,11 @@ fn check(f: &IrFunction, stage: &str) {
 /// Global optimization level (`-O0` .. `-O2`); 2 by default.
 pub static OPT_LEVEL: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(2);
 
+/// Debug knob: `IK8B_SKIP=rotate,ivs,...` disables individual passes.
+fn skip(pass: &str) -> bool {
+    std::env::var("IK8B_SKIP").map(|v| v.split(',').any(|p| p == pass)).unwrap_or(false)
+}
+
 fn opt_level() -> u8 {
     OPT_LEVEL.load(std::sync::atomic::Ordering::Relaxed)
 }
@@ -1895,31 +1900,33 @@ fn finish(mut f: IrFunction, level: u8) -> IrFunction {
     if level < 2 {
         return f;
     }
-    let rots = rotate_loops(&mut f);
+    let rots = if skip("rotate") { Vec::new() } else { rotate_loops(&mut f) };
     check(&f, "rotate");
     for r in &rots {
-        optimize_ivs(&mut f, r);
+        if !skip("ivs") {
+            optimize_ivs(&mut f, r);
+        }
         check(&f, "ivs");
     }
     f = cleanup(f);
     check(&f, "ivs-cleanup");
 
     for _ in 0..4 {
-        if !narrow_phis(&mut f) {
+        if skip("narrow") || !narrow_phis(&mut f) {
             break;
         }
         f = cleanup(f);
     }
     check(&f, "narrow");
 
-    if licm(&mut f) {
+    if !skip("licm") && licm(&mut f) {
         f = cleanup(f);
     }
     check(&f, "licm");
-    if sink_iv_increments(&mut f) {
+    if !skip("sink") && sink_iv_increments(&mut f) {
         check(&f, "sink");
     }
-    if hoist_consts(&mut f) {
+    if !skip("hoist") && hoist_consts(&mut f) {
         check(&f, "hoist-consts");
     }
     f
@@ -2066,7 +2073,7 @@ pub fn run_program(funcs: Vec<IrFunction>) -> HashMap<String, IrFunction> {
         names.push(f.name.clone());
         map.insert(f.name.clone(), prepare(f, level));
     }
-    if level >= 2 {
+    if level >= 2 && !skip("inline") {
         inline_program(&mut map, &names);
     }
     let mut out = HashMap::new();
