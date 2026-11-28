@@ -1249,6 +1249,24 @@ fn optimize_ivs(f: &mut IrFunction, r: &Rot) {
     if pt != r.header || pe != r.exit_pad || tt != r.header || te != r.exit_pad {
         return;
     }
+    // Symbolic addresses are loop invariant wherever they were first mentioned.
+    for &b in &cfg.rpo {
+        if !l.blocks.contains(&b) {
+            continue;
+        }
+        let (addrs, rest): (Vec<Inst>, Vec<Inst>) = f
+            .block_insts(b)
+            .iter()
+            .copied()
+            .partition(|&i| matches!(f.inst_data(i), InstData::StackAddr(_) | InstData::SymbolAddr(_)));
+        if !addrs.is_empty() {
+            *f.block_insts_mut(b) = rest;
+            let list = f.block_insts_mut(r.pre);
+            for (k, i) in addrs.into_iter().enumerate() {
+                list.insert(k, i);
+            }
+        }
+    }
     let defb = def_blocks(f, &cfg);
     let blocks = &l.blocks;
     let in_loop = |v: Value| defb.get(&v).map(|b| blocks.contains(b)).unwrap_or(false);

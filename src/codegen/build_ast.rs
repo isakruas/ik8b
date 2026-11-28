@@ -40,6 +40,9 @@ pub struct ProgramInfo {
     /// intrinsic that needs a register *address* as a compile-time literal (e.g.
     /// `@spm`'s SPMCSR operand) accept a per-device hardware-register constant.
     pub const_addr: HashMap<String, i32>,
+    /// True when `@main` is referenced anywhere besides its definition (called or
+    /// address-taken), i.e. its body may run more than once per reset.
+    pub main_referenced: bool,
 }
 
 impl ProgramInfo {
@@ -69,11 +72,13 @@ impl ProgramInfo {
                 ASTNode::Isr { .. } => {}
             }
         }
+        let main_referenced = format!("{:?}", ast).matches("\"@main\"").count() > 1;
         ProgramInfo {
             fn_ret,
             fn_params,
             const_ty,
             const_addr,
+            main_referenced,
         }
     }
 
@@ -214,6 +219,8 @@ struct Lower<'a> {
     /// into `CodeGenerator::warnings` so front ends decide how to present them.
     warnings: Vec<String>,
     temp_id: u32,
+    /// Nesting depth of loop statements at the point being lowered.
+    loop_depth: u32,
 }
 
 impl<'a> Lower<'a> {
@@ -230,6 +237,7 @@ impl<'a> Lower<'a> {
             narrow_warned: HashSet::new(),
             warnings: Vec::new(),
             temp_id: 0,
+            loop_depth: 0,
         }
     }
 
@@ -449,7 +457,12 @@ impl<'a> Lower<'a> {
                         // (RAM is not zeroed at reset). A LOOP is used rather than unrolled
                         // stores so a large array (e.g. `u8[128]`) does not explode into
                         // hundreds of instructions / register pressure.
-                        self.lower_array_init(name, slot, ty, expr)?;
+                        // Exception: the startup code clears every static slot, so a
+                        // zero fill that runs once (top level of `@main`) is redundant.
+                        let once = self.fn_name == "@main" && self.loop_depth == 0 && !self.info.main_referenced;
+                        if !(once && matches!(expr, Expr::Literal(0))) {
+                            self.lower_array_init(name, slot, ty, expr)?;
+                        }
                     }
                 } else {
                     // Coerce to the declared type so a wider initializer narrows
@@ -707,7 +720,10 @@ impl<'a> Lower<'a> {
 
         self.b.seal_block(bodyb);
         self.b.switch_to_block(bodyb);
-        self.lower_block(body)?;
+        self.loop_depth += 1;
+        let r = self.lower_block(body);
+        self.loop_depth -= 1;
+        r?;
         if !self.b.is_filled(self.b.current_block()) {
             let iv2 = self.b.use_var(var);
             let one = self.b.iconst(1, ity);
@@ -726,7 +742,10 @@ impl<'a> Lower<'a> {
         let header = self.b.create_block();
         self.b.jump(header);
         self.b.switch_to_block(header);
-        self.lower_block(body)?;
+        self.loop_depth += 1;
+        let r = self.lower_block(body);
+        self.loop_depth -= 1;
+        r?;
         if !self.b.is_filled(self.b.current_block()) {
             self.b.jump(header);
         }
