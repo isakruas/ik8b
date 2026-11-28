@@ -434,6 +434,12 @@ fn as_move(mf: &MFunc, inst: &MI) -> Option<(Unit, Unit)> {
     }
 }
 
+/// Bytes moved by a parallel-copy entry: a narrowing copy (word source into a
+/// byte destination) moves only the low byte.
+fn pc_bytes(mf: &MFunc, d: Unit, s: Unit) -> usize {
+    if mf.kind(d) == Kind::Word && mf.kind(s) == Kind::Word { 2 } else { 1 }
+}
+
 fn base_of_phys(u: Unit) -> u8 {
     if u < 32 { u as u8 } else { ((u - 32) * 2) as u8 }
 }
@@ -648,6 +654,7 @@ pub fn allocate(mf: &mut MFunc, env: &mut AllocEnv) -> Result<Allocation, String
                 groups.push(members);
             }
         }
+        if std::env::var("IK8B_DEBUG_SPILL").is_ok() { eprintln!("== {} round {} groups {:?}", mf.name, round, groups); for (i, m) in mf.insts.iter().enumerate() { eprintln!("{:4} {:?}", i, m); } }
         spill(mf, env, &groups, &mut pinned, &mut slot_of);
     }
     Err(format!("backend: spilling did not converge in {}", mf.name))
@@ -985,14 +992,14 @@ fn spill(
                     match (group_of.get(&d).copied(), group_of.get(&sr).copied()) {
                         (None, None) => keep.push((d, sr)),
                         (Some(gd), None) => {
-                            let n = if mf.kind(d) == Kind::Word { 2 } else { 1 };
+                            let n = pc_bytes(mf, d, sr);
                             for i in 0..n {
                                 slot_access(mf, env.feat, pinned, &mut pre_store, slots[gd].unwrap(), i as u16, B(sr, i == 1), false);
                             }
                         }
                         (None, Some(gs)) => {
                             let kind = mf.kind(sr);
-                            let n = if kind == Kind::Word { 2 } else { 1 };
+                            let n = pc_bytes(mf, d, sr);
                             if written.contains(&gs) {
                                 let t = mf.new_unit(kind);
                                 pinned.insert(t);
@@ -1004,7 +1011,7 @@ fn spill(
                         }
                         (Some(gd), Some(gs)) => {
                             let kind = mf.kind(sr);
-                            let n = if kind == Kind::Word { 2 } else { 1 };
+                            let n = pc_bytes(mf, d, sr);
                             let t = mf.new_unit(kind);
                             pinned.insert(t);
                             load_into(mf, pinned, &mut pre_load, gs, t, n);
