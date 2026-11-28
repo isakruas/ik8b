@@ -163,6 +163,9 @@ struct Isel<'a> {
     cur_block: u32,
     /// Bytes mirrored into r16.. in the current block (kept alive to its end).
     mirrored: usize,
+    /// Div/Rem results to be produced by an earlier sibling with the same
+    /// operands (keyed by the sibling's result value index).
+    divrem_pending: HashMap<usize, Unit>,
 }
 
 pub fn select(
@@ -191,6 +194,7 @@ pub fn select(
         err: None,
         cur_block: 0,
         mirrored: 0,
+        divrem_pending: HashMap::new(),
     };
     s.run()?;
     Ok(Selected { mf: s.mf, runtime: s.runtime })
@@ -1075,6 +1079,62 @@ impl<'a> Isel<'a> {
         Ok(())
     }
 
+    /// Sibling Div/Rem (opposite op, same operands and type) in the current block.
+    fn divrem_sibling(&self, res: Value, op: BinOp, lhs: Value, rhs: Value) -> Option<(Value, bool)> {
+        let me = self.def_inst(res)?;
+        let (blk, pos) = *self.inst_pos.get(&me.0)?;
+        let want = if op == BinOp::Div { BinOp::Rem } else { BinOp::Div };
+        let ty = self.ty(res);
+        for (k, &i) in self.f.block_insts(Block(blk)).iter().enumerate() {
+            if k == pos {
+                continue;
+            }
+            if let InstData::Binary { op: o, lhs: l, rhs: r } = self.f.inst_data(i) {
+                if *o == want && *l == lhs && *r == rhs && !self.absorbed[i.index()] {
+                    let v = self.f.inst_result(i)?;
+                    if self.ty(v) == ty {
+                        return Some((v, k < pos));
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    /// Reciprocal for unsigned division by the constant `k` on n-byte values:
+    /// `x / k == ((x >> p) * m) >> (8n + s)` for every x. `m` has at most
+    /// 8n + 1 bits (`long` when bit 8n is set). Every candidate is checked
+    /// against all inputs.
+    fn div_magic(k: u16, n: usize) -> Option<(u32, u32, u32, bool)> {
+        let bits = 8 * n as u32;
+        let xmax: u32 = if n == 1 { 0xFF } else { 0xFFFF };
+        if k < 2 || k as u32 > xmax {
+            return None;
+        }
+        let tz = k.trailing_zeros();
+        let check = |p: u32, m: u64, sh: u32| (0..=xmax).all(|x| (((x >> p) as u64 * m) >> sh) as u32 == x / k as u32);
+        for long in [false, true] {
+            for p in if tz > 0 { vec![0, tz] } else { vec![0] } {
+                let kk = (k >> p) as u64;
+                for s in 0..bits {
+                    let sh = bits + s;
+                    let m = ((1u64 << sh) + kk - 1) / kk;
+                    let lim = if long { 2u64 << bits } else { 1u64 << bits };
+                    if m >= lim {
+                        break;
+                    }
+                    if long && (m < (1u64 << bits) || s == 0) {
+                        continue;
+                    }
+                    if check(p, m, sh) {
+                        return Some((p, m as u32, s, long));
+                    }
+                }
+            }
+        }
+        None
+    }
+
     fn lower_divrem(
         &mut self,
         res: Value,
@@ -1107,6 +1167,30 @@ impl<'a> Isel<'a> {
                 return Ok(());
             }
         }
+        // Quotient and remainder come out of one computation: a later sibling
+        // leaves its result to the earlier one, which defines both.
+        let (mut qd, mut rd) = if op == BinOp::Div { (Some(d), None) } else { (None, Some(d)) };
+        match self.divrem_sibling(res, op, lhs, rhs) {
+            Some((sib, true)) => {
+                let _ = self.unit(sib); // keep the earlier sibling alive
+                self.divrem_pending.insert(sib.index(), d);
+                return Ok(());
+            }
+            _ => {
+                if let Some(other) = self.divrem_pending.remove(&res.index()) {
+                    if op == BinOp::Div { rd = Some(other) } else { qd = Some(other) }
+                }
+            }
+        }
+        if !signed && self.cx.feat.mul {
+            if let Some(k) = self.kval(rhs) {
+                let k = if n == 1 { k & 0xFF } else { k };
+                if let Some((p, m, s, long)) = Self::div_magic(k, n) {
+                    self.const_divrem(n, lhs, k, p, m, s, long, qd, rd);
+                    return Ok(());
+                }
+            }
+        }
         self.to_phys(&[(24, lhs), (22, rhs)]);
         let (name, uses): (&'static str, &[u8]) = match (n, signed) {
             (1, false) => ("__udivmodqi4", &[24, 22]),
@@ -1115,14 +1199,132 @@ impl<'a> Isel<'a> {
             (_, true) => ("__divmodhi4", &[24, 25, 22, 23]),
         };
         self.rt_call(name, uses);
-        // Quotient in r24(:r25); remainder in r25 (8-bit) or r22:r23 (16-bit).
-        let src = match (op, n) {
-            (BinOp::Div, _) => 24,
-            (_, 1) => 25,
-            _ => 26,
-        };
-        self.from_phys(d, n, src);
+        // Quotient in r24(:r25); remainder in r25 (8-bit) or r27:r26 (16-bit).
+        if let Some(q) = qd {
+            self.from_phys(q, n, 24);
+        }
+        if let Some(r) = rd {
+            self.from_phys(r, n, if n == 1 { 25 } else { 26 });
+        }
         Ok(())
+    }
+
+    /// Unsigned division by the constant `k` through a reciprocal multiply
+    /// (see `div_magic`); the remainder is `x - q * k`.
+    #[allow(clippy::too_many_arguments)]
+    fn const_divrem(&mut self, n: usize, x: Value, k: u16, p: u32, m: u32, s: u32, long: bool, qd: Option<Unit>, rd: Option<Unit>) {
+        let wk = if n == 2 { Kind::Word } else { Kind::Byte };
+        let q = match qd {
+            Some(q) => q,
+            None => self.tmp(wk),
+        };
+        let xb: Vec<Option<B>> = if p > 0 {
+            let t = self.tmp(wk);
+            self.copy_into(t, x);
+            self.shift_const(t, n, p, false, false);
+            (0..n).map(|i| Some(B(t, i == 1))).collect()
+        } else {
+            (0..n)
+                .map(|i| if self.bv(x, i) == BV::K(0) { None } else { Some(self.reg(x, i)) })
+                .collect()
+        };
+        let m = m as u16; // low n bytes; bit 8n is `long`
+        if n == 1 {
+            match xb[0] {
+                None => self.load_const(q, 1, 0),
+                Some(x0) => {
+                    let mr = self.kreg(m as u8);
+                    self.e(MI::Mul(x0, mr));
+                    self.e(MI::mov(lo(q), B::r(1)));
+                    self.clr_r1();
+                    if long {
+                        self.e(MI::RR(Op2::Add, lo(q), x0));
+                        self.e(MI::R1(Op1::Ror, lo(q)));
+                        self.shift_const(q, 1, s - 1, false, false);
+                    } else {
+                        self.shift_const(q, 1, s, false, false);
+                    }
+                }
+            }
+        } else {
+            // hi16(x * m) accumulated in a0 (discarded low byte) and q (bytes 2..3).
+            let m0 = self.kreg(m as u8);
+            let m1 = self.kreg((m >> 8) as u8);
+            let a0 = lo(self.tmp(Kind::Byte));
+            self.load_const(q, 2, 0);
+            let (ql, qh) = (lo(q), hi(q));
+            let mut first = true;
+            for (i, j) in [(0usize, 0usize), (0, 1), (1, 0), (1, 1)] {
+                let Some(xi) = xb[i] else { continue };
+                let mj = if j == 0 { m0 } else { m1 };
+                if (m >> (8 * j)) & 0xFF == 0 {
+                    continue;
+                }
+                self.e(MI::Mul(xi, mj));
+                match i + j {
+                    0 => {
+                        self.e(MI::mov(a0, B::r(1)));
+                        first = false;
+                    }
+                    1 => {
+                        if first {
+                            self.e(MI::mov(a0, B::r(0)));
+                            self.e(MI::RR(Op2::Add, ql, B::r(1)));
+                            first = false;
+                        } else {
+                            self.e(MI::RR(Op2::Add, a0, B::r(0)));
+                            self.e(MI::RR(Op2::Adc, ql, B::r(1)));
+                            // ql cannot carry out here, so qh (zero) takes just the carry.
+                            self.e(MI::RR(Op2::Adc, qh, qh));
+                        }
+                    }
+                    _ => {
+                        self.e(MI::RR(Op2::Add, ql, B::r(0)));
+                        self.e(MI::RR(Op2::Adc, qh, B::r(1)));
+                    }
+                }
+            }
+            self.clr_r1();
+            if long {
+                // hi16(x * (2^16 + m)) = hi16(x * m) + x: a 17-bit sum, shifted right once
+                // through the carry.
+                let z = self.zero_reg();
+                let x0 = xb[0].unwrap_or(z);
+                self.e(MI::RR(Op2::Add, ql, x0));
+                match xb[1] {
+                    Some(x1) => self.e(MI::RR(Op2::Adc, qh, x1)),
+                    None => self.e(MI::RR(Op2::Adc, qh, z)),
+                }
+                self.e(MI::R1(Op1::Ror, qh));
+                self.e(MI::R1(Op1::Ror, ql));
+                self.shift_const(q, 2, s - 1, false, false);
+            } else {
+                self.shift_const(q, 2, s, false, false);
+            }
+        }
+        if let Some(r) = rd {
+            // r = x - q*k
+            self.copy_into(r, x);
+            let k0 = self.kreg(k as u8);
+            if n == 1 {
+                self.e(MI::Mul(lo(q), k0));
+                self.e(MI::RR(Op2::Sub, lo(r), B::r(0)));
+            } else {
+                let p = self.tmp(Kind::Word);
+                self.e(MI::Mul(lo(q), k0));
+                self.e(MI::Movw(p, pw(0)));
+                self.e(MI::Mul(hi(q), k0));
+                self.e(MI::RR(Op2::Add, hi(p), B::r(0)));
+                if k >> 8 != 0 {
+                    let k1 = self.kreg((k >> 8) as u8);
+                    self.e(MI::Mul(lo(q), k1));
+                    self.e(MI::RR(Op2::Add, hi(p), B::r(0)));
+                }
+                self.e(MI::RR(Op2::Sub, lo(r), lo(p)));
+                self.e(MI::RR(Op2::Sbc, hi(r), hi(p)));
+            }
+            self.clr_r1();
+        }
     }
 
     fn shift_const(&mut self, d: Unit, n: usize, k: u32, left: bool, signed: bool) {
