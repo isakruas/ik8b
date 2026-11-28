@@ -1142,6 +1142,8 @@ fn rotate_loops(f: &mut IrFunction) -> Vec<Rot> {
 struct Aff {
     iv: usize,
     base: Option<Value>,
+    /// A second loop-invariant addend (e.g. `p + 6*i + j`).
+    base2: Option<Value>,
     k: i64,
     c: i64,
 }
@@ -1150,6 +1152,9 @@ struct Iv {
     idx: usize,
     p: Value,
     step: i64,
+    /// An unsigned 8-bit up-counter kept below a loop-invariant bound by both
+    /// the guard and the latch test: its zero extension never wraps.
+    nowrap: bool,
 }
 
 fn affine(
@@ -1160,7 +1165,7 @@ fn affine(
     depth: u32,
 ) -> Option<Aff> {
     if let Some(i) = ivs.iter().position(|iv| iv.p == v) {
-        return Some(Aff { iv: i, base: None, k: 1, c: 0 });
+        return Some(Aff { iv: i, base: None, base2: None, k: 1, c: 0 });
     }
     if depth > 8 || !in_loop(v) || !is_plain(f.value_type(v)) {
         return None;
@@ -1174,6 +1179,10 @@ fn affine(
                 return None;
             }
             Some(a)
+        }
+        InstData::Cast { op: CastOp::Zext, arg } if wide => {
+            let i = ivs.iter().position(|iv| iv.p == *arg && iv.nowrap)?;
+            Some(Aff { iv: i, base: None, base2: None, k: 1, c: 0 })
         }
         InstData::Binary { op: BinOp::Add, lhs, rhs } => {
             let (x, y) = (*lhs, *rhs);
@@ -1190,18 +1199,31 @@ fn affine(
             if !wide {
                 return None;
             }
-            if let Some(mut a) = affine(f, x, ivs, in_loop, depth + 1) {
-                if a.base.is_none() && !in_loop(y) && is_w16(f.value_type(y)) {
-                    a.base = Some(y);
-                    return Some(a);
+            let add_base = |mut a: Aff, b: Value| -> Option<Aff> {
+                if in_loop(b) || !is_w16(f.value_type(b)) {
+                    return None;
                 }
-                return None;
+                if a.base.is_none() {
+                    a.base = Some(b);
+                } else if a.base2.is_none() {
+                    let a0 = a.base.unwrap();
+                    // canonical order so groups match regardless of association
+                    if b.index() < a0.index() {
+                        a.base = Some(b);
+                        a.base2 = Some(a0);
+                    } else {
+                        a.base2 = Some(b);
+                    }
+                } else {
+                    return None;
+                }
+                Some(a)
+            };
+            if let Some(a) = affine(f, x, ivs, in_loop, depth + 1) {
+                return add_base(a, y);
             }
-            if let Some(mut a) = affine(f, y, ivs, in_loop, depth + 1) {
-                if a.base.is_none() && !in_loop(x) && is_w16(f.value_type(x)) {
-                    a.base = Some(x);
-                    return Some(a);
-                }
+            if let Some(a) = affine(f, y, ivs, in_loop, depth + 1) {
+                return add_base(a, x);
             }
             None
         }
@@ -1298,7 +1320,23 @@ fn optimize_ivs(f: &mut IrFunction, r: &Rot) {
         if let Some(InstData::Binary { op: BinOp::Add, lhs, rhs }) = def_data(f, t_args[k]) {
             let step = if *lhs == p { cst(f, *rhs) } else if *rhs == p { cst(f, *lhs) } else { None };
             if let Some(s) = step {
-                ivs.push(Iv { idx: k, p, step: s as i16 as i64 });
+                let bounded = |c: Value, x: Value| -> Option<Value> {
+                    match def_data(f, c)? {
+                        InstData::Icmp { cond: Cond::Lt, lhs, rhs } if *lhs == x && (!in_loop(*rhs) || cst(f, *rhs).is_some()) => Some(*rhs),
+                        _ => None,
+                    }
+                };
+                let gcond = then_target(f, r.pre).map(|t| t.0);
+                let nowrap = s == 1
+                    && f.value_type(p) == IrType::U8
+                    && match (bounded(tcond, t_args[k]), gcond.and_then(|g| bounded(g, p_args[k]))) {
+                        (Some(b1), Some(b2)) => b1 == b2 || (cst(f, b1).is_some() && cst(f, b1) == cst(f, b2)),
+                        _ => false,
+                    };
+                if std::env::var("IK8B_DEBUG_IV").is_ok() {
+                    eprintln!("iv {:?} {:?} step {} nowrap {} tcond {:?} gcond {:?} targ {:?} parg {:?}", p, f.value_type(p), s, nowrap, def_data(f, tcond), gcond.and_then(|g| def_data(f, g)), t_args[k], p_args[k]);
+                }
+                ivs.push(Iv { idx: k, p, step: s as i16 as i64, nowrap });
             }
         }
     }
@@ -1345,12 +1383,13 @@ fn optimize_ivs(f: &mut IrFunction, r: &Rot) {
         }
     }
     cands.retain(|c| c.a.k != 0 && (c.a.base.is_some() || c.a.k != 1));
-    let mut groups: Vec<(usize, Option<Value>, i64, bool, Vec<usize>)> = Vec::new();
+    let mut groups: Vec<(usize, (Option<Value>, Option<Value>), i64, bool, Vec<usize>)> = Vec::new();
     for (ci, c) in cands.iter().enumerate() {
         let w = f.value_type(c.v).width() == Width::W16;
-        match groups.iter_mut().find(|g| g.0 == c.a.iv && g.1 == c.a.base && g.2 == c.a.k && g.3 == w) {
+        let bk = (c.a.base, c.a.base2);
+        match groups.iter_mut().find(|g| g.0 == c.a.iv && g.1 == bk && g.2 == c.a.k && g.3 == w) {
             Some(g) => g.4.push(ci),
-            None => groups.push((c.a.iv, c.a.base, c.a.k, w, vec![ci])),
+            None => groups.push((c.a.iv, bk, c.a.k, w, vec![ci])),
         }
     }
     groups.truncate(4);
@@ -1370,16 +1409,20 @@ fn optimize_ivs(f: &mut IrFunction, r: &Rot) {
         let iv_wide = f.value_type(iv.p).width() == Width::W16;
         if iv_wide != *wide {
             if *wide {
-                continue; // an 8-bit counter cannot drive a 16-bit value (it may wrap)
+                if !iv.nowrap {
+                    continue; // an 8-bit counter cannot drive a 16-bit value (it may wrap)
+                }
+                tv = emit_before_term(f, r.pre, InstData::Cast { op: CastOp::Zext, arg: tv }, wt);
+            } else {
+                tv = emit_before_term(f, r.pre, InstData::Cast { op: CastOp::Trunc, arg: tv }, wt);
             }
-            tv = emit_before_term(f, r.pre, InstData::Cast { op: CastOp::Trunc, arg: tv }, wt);
         }
         if *k != 1 {
             let kc = emit_before_term(f, r.pre, InstData::Iconst(wrap(*k, wt)), wt);
             tv = emit_before_term(f, r.pre, InstData::Binary { op: BinOp::Mul, lhs: tv, rhs: kc }, wt);
         }
-        if let Some(bv) = base {
-            tv = emit_before_term(f, r.pre, InstData::Binary { op: BinOp::Add, lhs: *bv, rhs: tv }, qty);
+        for bv in [base.0, base.1].into_iter().flatten() {
+            tv = emit_before_term(f, r.pre, InstData::Binary { op: BinOp::Add, lhs: bv, rhs: tv }, qty);
         }
         if cmin != 0 {
             let cc = emit_before_term(f, r.pre, InstData::Iconst(wrap(cmin, wt)), wt);
@@ -1899,6 +1942,11 @@ fn prepare(f: IrFunction, level: u8) -> IrFunction {
 fn finish(mut f: IrFunction, level: u8) -> IrFunction {
     if level < 2 {
         return f;
+    }
+    // Hoist invariants first so address bases are visible to IV strength reduction.
+    if !skip("licm0") && licm(&mut f) {
+        f = cleanup(f);
+        check(&f, "licm0");
     }
     let rots = if skip("rotate") { Vec::new() } else { rotate_loops(&mut f) };
     check(&f, "rotate");

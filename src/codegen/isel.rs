@@ -2051,7 +2051,12 @@ impl<'a> Isel<'a> {
                     }
                 }
                 Addr::Ptr(base, q) => {
-                    let t = self.ptr_tmp(base);
+                    // Loads that only read the pointer use it in place, which lets an
+                    // induction pointer stay in X/Y/Z without a copy.
+                    let in_place = self.kval(base).is_none()
+                        && !matches!(self.def(base), Some(InstData::Cast { .. }))
+                        && ((n == 1 && q == 0) || (q > 0 && q as usize + n - 1 <= 63 && self.cx.feat.ldd));
+                    let t = if in_place { self.whole(base) } else { self.ptr_tmp(base) };
                     self.load_via(d, n, t, q);
                 }
             },
