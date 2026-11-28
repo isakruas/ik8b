@@ -773,8 +773,13 @@ fn simplify(f: &mut IrFunction, inst: Inst, uses: &Uses, out: &mut Vec<Inst>) ->
             if cl.is_some() && cr.is_some() {
                 return Action::Keep;
             }
-            if cl.is_some() {
+            // The left operand's type decides signed vs unsigned comparison, so the
+            // operands may only trade places when both agree on it.
+            if cl.is_some() && f.value_type(lhs) == f.value_type(rhs) {
                 return Action::Replace(InstData::Icmp { cond: swap_cond(cond), lhs: rhs, rhs: lhs });
+            }
+            if cl.is_some() {
+                return Action::Keep;
             }
             let oty = f.value_type(lhs);
             let eq = matches!(cond, Cond::Eq | Cond::Ne);

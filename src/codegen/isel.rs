@@ -355,6 +355,16 @@ impl<'a> Isel<'a> {
             InstData::SymbolAddr(name) if name.starts_with("$str:") => {
                 self.cx.str_data.get(name).copied()
             }
+            InstData::Cast { op, arg } => {
+                let a = self.kval_depth(*arg, depth + 1)?;
+                let from1 = self.nb(*arg) == 1;
+                let wide = match op {
+                    CastOp::Zext => if from1 { a & 0xFF } else { a },
+                    CastOp::Sext => if from1 { a as u8 as i8 as i16 as u16 } else { a },
+                    CastOp::Trunc => a,
+                };
+                Some(if self.nb(v) == 1 { wide & 0xFF } else { wide })
+            }
             InstData::Binary { op: BinOp::Add, lhs, rhs } if matches!(self.ty(v), IrType::Ptr { .. }) => {
                 let a = self.kval_depth(*lhs, depth + 1)?;
                 let b = self.kval_depth(*rhs, depth + 1)?;
@@ -432,6 +442,19 @@ impl<'a> Isel<'a> {
                     self.kreg(k)
                 }
             }
+        }
+    }
+
+    /// An immediate-capable (r16..r31) home for `b`: physical low registers such
+    /// as the zero register are copied to a fresh temporary first.
+    fn upper(&mut self, b: B) -> B {
+        match b.phys() {
+            Some(p) if p < 16 => {
+                let t = self.tmp(Kind::Byte);
+                self.e(MI::mov(lo(t), b));
+                lo(t)
+            }
+            _ => b,
         }
     }
 
@@ -1407,10 +1430,10 @@ impl<'a> Isel<'a> {
                     if let Some(z) = self.cx.feat.zero() {
                         self.e(MI::RR(Op2::Cp, a, B::r(z)));
                     } else {
-                        self.e(MI::RI(OpI::Cpi, a, 0));
+                        { let a = self.upper(a); self.e(MI::RI(OpI::Cpi, a, 0)); }
                     }
                 } else {
-                    self.e(MI::RI(OpI::Cpi, a, klo));
+                    { let a = self.upper(a); self.e(MI::RI(OpI::Cpi, a, klo)); }
                 }
                 return CmpOut::Flags(cc_for(c, signed && !byte_only));
             }
@@ -1422,7 +1445,7 @@ impl<'a> Isel<'a> {
                 self.e(MI::RR(Op2::Cpc, a1, B::r(1)));
             } else {
                 let kh = self.kreg(khi);
-                self.e(MI::RI(OpI::Cpi, a0, klo));
+                { let a0 = self.upper(a0); self.e(MI::RI(OpI::Cpi, a0, klo)); }
                 self.e(MI::RR(Op2::Cpc, a1, kh));
             }
             return CmpOut::Flags(cc_for(c, signed));
@@ -1562,7 +1585,7 @@ impl<'a> Isel<'a> {
         if let Some(z) = self.cx.feat.zero() {
             self.e(MI::RR(Op2::Cp, r, B::r(z)));
         } else {
-            self.e(MI::RI(OpI::Cpi, r, 0));
+            { let r = self.upper(r); self.e(MI::RI(OpI::Cpi, r, 0)); }
         }
         self.e(MI::Br { cc: CC::NE, t, f });
     }
