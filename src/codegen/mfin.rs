@@ -88,7 +88,7 @@ fn unit_bytes(u: Unit) -> Vec<u8> {
 }
 
 /// Sequentializes a parallel copy of physical registers.
-fn expand_parcopy(moves: &[(Unit, Unit)], feat: &Features, out: &mut Vec<MI>) {
+fn expand_parcopy(moves: &[(Unit, Unit)], feat: &Features, flags_dead: bool, out: &mut Vec<MI>) {
     let mut pend: Vec<(u8, u8)> = Vec::new();
     for &(d, s) in moves {
         let (db, sb) = (unit_bytes(d), unit_bytes(s));
@@ -99,6 +99,8 @@ fn expand_parcopy(moves: &[(Unit, Unit)], feat: &Features, out: &mut Vec<MI>) {
         }
     }
     let scratch = feat.scratch();
+    let pair_park = flags_dead && feat.movw && scratch == 0 && feat.zero() == Some(1);
+    let mut used_r1 = false;
     let mut seq: Vec<(u8, u8)> = Vec::new();
     while !pend.is_empty() {
         let ready = pend
@@ -118,6 +120,24 @@ fn expand_parcopy(moves: &[(Unit, Unit)], feat: &Features, out: &mut Vec<MI>) {
                         }
                     }
                 }
+            }
+            None if pair_park && {
+                let (d, s) = pend[0];
+                d % 2 == 0 && pend.iter().any(|&(d2, s2)| d2 == d + 1 && s2 == s.wrapping_add(1))
+            } => {
+                // Cycle of register pairs: park a whole pair in r1:r0 with one MOVW
+                // (r1 is re-zeroed afterwards).
+                let (d, _) = pend[0];
+                seq.push((0, d));
+                seq.push((1, d + 1));
+                for m in pend.iter_mut() {
+                    if m.1 == d {
+                        m.1 = 0;
+                    } else if m.1 == d + 1 {
+                        m.1 = 1;
+                    }
+                }
+                used_r1 = true;
             }
             None => {
                 // Cycle: park one destination's current value in the scratch.
@@ -142,14 +162,57 @@ fn expand_parcopy(moves: &[(Unit, Unit)], feat: &Features, out: &mut Vec<MI>) {
             i += 1;
         }
     }
+    if used_r1 {
+        out.push(MI::RR(Op2::Eor, B::r(1), B::r(1)));
+    }
+}
+
+/// Whether the status flags are dead right after instruction `i`: along the
+/// single straight-line path that follows (through labels and unconditional
+/// jumps), some instruction writes them before anything reads them.
+fn flags_dead_after(mf: &MFunc, i: usize) -> bool {
+    let (mut u, mut d) = (Vec::new(), Vec::new());
+    let mut j = i + 1;
+    for _ in 0..256 {
+        let Some(inst) = mf.insts.get(j) else { return false };
+        match inst {
+            MI::Label(_) => {
+                j += 1;
+                continue;
+            }
+            MI::Jmp(l) => {
+                match mf.insts.iter().position(|x| matches!(x, MI::Label(l2) if l2 == l)) {
+                    Some(p) => {
+                        j = p + 1;
+                        continue;
+                    }
+                    None => return false,
+                }
+            }
+            _ if inst.is_terminator() => return false,
+            _ => {}
+        }
+        super::mra::uses_defs(mf, inst, &mut u, &mut d);
+        if u.contains(&super::mra::FLAGS) {
+            return false;
+        }
+        if d.contains(&super::mra::FLAGS) {
+            return true;
+        }
+        j += 1;
+    }
+    false
 }
 
 fn expand_pseudos(mf: &mut MFunc, feat: &Features) {
+    let dead: Vec<bool> = (0..mf.insts.len())
+        .map(|i| matches!(mf.insts[i], MI::ParCopy(_)) && flags_dead_after(mf, i))
+        .collect();
     let old = std::mem::take(&mut mf.insts);
     let mut out = Vec::with_capacity(old.len());
-    for inst in old {
+    for (i, inst) in old.into_iter().enumerate() {
         match inst {
-            MI::ParCopy(moves) => expand_parcopy(&moves, feat, &mut out),
+            MI::ParCopy(moves) => expand_parcopy(&moves, feat, dead[i], &mut out),
             MI::Movw(d, s) => {
                 if d == s {
                     continue;
