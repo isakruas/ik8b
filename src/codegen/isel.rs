@@ -798,6 +798,41 @@ impl<'a> Isel<'a> {
                 {
                     std::mem::swap(&mut l, &mut r);
                 }
+                // acc + a*b with byte operands: add the product straight out of r1:r0.
+                if self.cx.feat.mul && self.ty(res).frac() == 0 {
+                    for (acc, m) in [(l, r), (r, l)] {
+                        let Some(InstData::Binary { op: BinOp::Mul, lhs: ma, rhs: mb }) = self.def(m) else { continue };
+                        let (ma, mb) = (*ma, *mb);
+                        let same_block = self
+                            .def_inst(m)
+                            .and_then(|i| self.inst_pos.get(&i.0))
+                            .map(|p| p.0 == self.cur_block)
+                            .unwrap_or(false);
+                        if self.use_count[m.index()] != 1
+                            || !same_block
+                            || self.nb(m) != n
+                            || self.ty(m).frac() != 0
+                            || self.kval(ma).is_some()
+                            || self.kval(mb).is_some()
+                            || self.kval(acc).is_some()
+                        {
+                            continue;
+                        }
+                        if n == 2 && (self.bv(ma, 1) != BV::K(0) || self.bv(mb, 1) != BV::K(0)) {
+                            continue;
+                        }
+                        self.copy_into(d, acc);
+                        let a = self.reg(ma, 0);
+                        let b = self.reg(mb, 0);
+                        self.e(MI::Mul(a, b));
+                        self.e(MI::RR(Op2::Add, lo(d), B::r(0)));
+                        if n == 2 {
+                            self.e(MI::RR(Op2::Adc, hi(d), B::r(1)));
+                        }
+                        self.clr_r1();
+                        return Ok(());
+                    }
+                }
                 self.copy_into(d, l);
                 if let Some(k) = self.kval(r) {
                     self.add_const(d, n, k);

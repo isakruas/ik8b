@@ -27,6 +27,7 @@ mod builder;
 mod build_ast;
 mod opt;
 mod mid;
+mod mopt;
 mod print;
 mod mir;
 mod isel;

@@ -1146,10 +1146,19 @@ fn affine(
     if let Some(i) = ivs.iter().position(|iv| iv.p == v) {
         return Some(Aff { iv: i, base: None, k: 1, c: 0 });
     }
-    if depth > 8 || !in_loop(v) || !is_w16(f.value_type(v)) {
+    if depth > 8 || !in_loop(v) || !is_plain(f.value_type(v)) {
         return None;
     }
+    let wide = f.value_type(v).width() == Width::W16;
     match def_data(f, v)? {
+        // The low byte of an affine 16-bit value is affine modulo 256.
+        InstData::Cast { op: CastOp::Trunc, arg } if !wide => {
+            let a = affine(f, *arg, ivs, in_loop, depth + 1)?;
+            if a.base.is_some() {
+                return None;
+            }
+            Some(a)
+        }
         InstData::Binary { op: BinOp::Add, lhs, rhs } => {
             let (x, y) = (*lhs, *rhs);
             if let Some(c) = cst(f, y) {
@@ -1161,6 +1170,9 @@ fn affine(
                 let mut a = affine(f, y, ivs, in_loop, depth + 1)?;
                 a.c += c as i16 as i64;
                 return Some(a);
+            }
+            if !wide {
+                return None;
             }
             if let Some(mut a) = affine(f, x, ivs, in_loop, depth + 1) {
                 if a.base.is_none() && !in_loop(y) && is_w16(f.value_type(y)) {
@@ -1246,7 +1258,7 @@ fn optimize_ivs(f: &mut IrFunction, r: &Rot) {
     let p_args = args_to(f, r.pre, r.header).unwrap();
     let mut ivs: Vec<Iv> = Vec::new();
     for (k, &p) in params.iter().enumerate() {
-        if !is_w16(f.value_type(p)) {
+        if !is_plain(f.value_type(p)) {
             continue;
         }
         if let Some(InstData::Binary { op: BinOp::Add, lhs, rhs }) = def_data(f, t_args[k]) {
@@ -1277,11 +1289,11 @@ fn optimize_ivs(f: &mut IrFunction, r: &Rot) {
                 continue;
             }
             let Some(v) = f.inst_result(i) else { continue };
-            if !is_w16(f.value_type(v)) {
+            if !is_plain(f.value_type(v)) {
                 continue;
             }
             if let Some(a) = affine(f, v, &ivs, &in_loop, 0) {
-                if (a.base.is_some() || a.k != 1) && a.k != 0 {
+                if a.k != 0 {
                     cands.push(Cand { inst: i, v, a });
                 }
             }
@@ -1290,17 +1302,28 @@ fn optimize_ivs(f: &mut IrFunction, r: &Rot) {
     let cand_insts: HashSet<Inst> = cands.iter().map(|c| c.inst).collect();
     cands.retain(|c| uses.users(c.v).iter().any(|u| !cand_insts.contains(u)));
 
-    let mut groups: Vec<(usize, Option<Value>, i64, Vec<usize>)> = Vec::new();
+    // Normalize coefficients to the ring of the candidate's width.
+    for c in cands.iter_mut() {
+        let wt = if f.value_type(c.v).width() == Width::W16 { IrType::U16 } else { IrType::U8 };
+        c.a.k = wrap(c.a.k, wt);
+        if wt == IrType::U8 {
+            c.a.c = wrap(c.a.c, wt);
+        }
+    }
+    cands.retain(|c| c.a.k != 0 && (c.a.base.is_some() || c.a.k != 1));
+    let mut groups: Vec<(usize, Option<Value>, i64, bool, Vec<usize>)> = Vec::new();
     for (ci, c) in cands.iter().enumerate() {
-        match groups.iter_mut().find(|g| g.0 == c.a.iv && g.1 == c.a.base && g.2 == c.a.k) {
-            Some(g) => g.3.push(ci),
-            None => groups.push((c.a.iv, c.a.base, c.a.k, vec![ci])),
+        let w = f.value_type(c.v).width() == Width::W16;
+        match groups.iter_mut().find(|g| g.0 == c.a.iv && g.1 == c.a.base && g.2 == c.a.k && g.3 == w) {
+            Some(g) => g.4.push(ci),
+            None => groups.push((c.a.iv, c.a.base, c.a.k, w, vec![ci])),
         }
     }
     groups.truncate(4);
     let mut alias: HashMap<Value, Value> = HashMap::new();
-    for (ivi, base, k, members) in &groups {
+    for (ivi, base, k, wide, members) in &groups {
         let iv = &ivs[*ivi];
+        let wt = if *wide { IrType::U16 } else { IrType::U8 };
         let cmin = members.iter().map(|&m| cands[m].a.c).min().unwrap();
         let qty = members
             .iter()
@@ -1310,20 +1333,27 @@ fn optimize_ivs(f: &mut IrFunction, r: &Rot) {
             .unwrap();
         // initial value, computed in the preheader
         let mut tv = p_args[iv.idx];
+        let iv_wide = f.value_type(iv.p).width() == Width::W16;
+        if iv_wide != *wide {
+            if *wide {
+                continue; // an 8-bit counter cannot drive a 16-bit value (it may wrap)
+            }
+            tv = emit_before_term(f, r.pre, InstData::Cast { op: CastOp::Trunc, arg: tv }, wt);
+        }
         if *k != 1 {
-            let kc = emit_before_term(f, r.pre, InstData::Iconst(wrap(*k, IrType::U16)), IrType::U16);
-            tv = emit_before_term(f, r.pre, InstData::Binary { op: BinOp::Mul, lhs: tv, rhs: kc }, IrType::U16);
+            let kc = emit_before_term(f, r.pre, InstData::Iconst(wrap(*k, wt)), wt);
+            tv = emit_before_term(f, r.pre, InstData::Binary { op: BinOp::Mul, lhs: tv, rhs: kc }, wt);
         }
         if let Some(bv) = base {
             tv = emit_before_term(f, r.pre, InstData::Binary { op: BinOp::Add, lhs: *bv, rhs: tv }, qty);
         }
         if cmin != 0 {
-            let cc = emit_before_term(f, r.pre, InstData::Iconst(wrap(cmin, IrType::U16)), IrType::U16);
+            let cc = emit_before_term(f, r.pre, InstData::Iconst(wrap(cmin, wt)), wt);
             tv = emit_before_term(f, r.pre, InstData::Binary { op: BinOp::Add, lhs: tv, rhs: cc }, qty);
         }
         let q = f.append_block_param(r.header, qty);
         with_args_to(f, r.pre, r.header, |a| a.push(tv));
-        let sc = emit_before_term(f, r.latch, InstData::Iconst(wrap(k * iv.step, IrType::U16)), IrType::U16);
+        let sc = emit_before_term(f, r.latch, InstData::Iconst(wrap(k * iv.step, wt)), wt);
         let qn = emit_before_term(f, r.latch, InstData::Binary { op: BinOp::Add, lhs: q, rhs: sc }, qty);
         with_args_to(f, r.latch, r.header, |a| a.push(qn));
         for &m in members {
@@ -1333,7 +1363,7 @@ fn optimize_ivs(f: &mut IrFunction, r: &Rot) {
                 alias.insert(c.v, q);
             } else {
                 let b = defb[&c.v];
-                let (ki, kv) = f.create_inst(InstData::Iconst(wrap(delta, IrType::U16)), IrType::U16);
+                let (ki, kv) = f.create_inst(InstData::Iconst(wrap(delta, wt)), wt);
                 let list = f.block_insts_mut(b);
                 let pos = list.iter().position(|&x| x == c.inst).unwrap();
                 list.insert(pos, ki);
@@ -1642,6 +1672,146 @@ pub fn licm(f: &mut IrFunction) -> bool {
     changed
 }
 
+/// Late pass (no GVN afterwards): when a loop-carried pointer `q` is advanced by
+/// `n = q + c` early in the body and `n` is also used as a memory address, give the
+/// back edge its own copy of the increment at the end of the latch. The address uses
+/// fold into `q + c` displacement addressing and `q`/`n'` share one register.
+fn sink_iv_increments(f: &mut IrFunction) -> bool {
+    let cfg = Cfg::new(f);
+    let uses = analyze_uses(f, &cfg);
+    let loops = find_loops(f, &cfg);
+    let mut changed = false;
+    for l in &loops {
+        if l.latches.len() != 1 {
+            continue;
+        }
+        let latch = l.latches[0];
+        let Some(args) = args_to(f, latch, l.header) else { continue };
+        let term = f.terminator(latch).unwrap();
+        let params = f.block_params(l.header).to_vec();
+        for (k, &q) in params.iter().enumerate() {
+            let n = args[k];
+            let Some(InstData::Binary { op: BinOp::Add, lhs, rhs }) = def_data(f, n).cloned() else { continue };
+            if lhs != q || !is_w16(f.value_type(q)) {
+                continue;
+            }
+            let Some(c) = cst(f, rhs) else { continue };
+            if !(1..=63).contains(&c) {
+                continue;
+            }
+            let others: Vec<Inst> = uses.users(n).iter().copied().filter(|&u| u != term).collect();
+            if others.is_empty() {
+                continue;
+            }
+            let all_mem = others.iter().all(|&u| match f.inst_data(u) {
+                InstData::Load { addr, .. } => *addr == n,
+                InstData::Store { addr, val, .. } => *addr == n && *val != n,
+                _ => false,
+            });
+            // `n` must reach the terminator only as this one back-edge argument.
+            let mut cnt = 0;
+            for_each_live_operand(f, term, &uses.live_val, |v| {
+                if v == n {
+                    cnt += 1
+                }
+            });
+            if !all_mem || cnt != 1 {
+                continue;
+            }
+            let ty = f.value_type(n);
+            // Place the increment ahead of the exit test's own computation so the
+            // decrement-and-branch pair stays adjacent.
+            let (ni, nv) = f.create_inst(InstData::Binary { op: BinOp::Add, lhs: q, rhs }, ty);
+            let n2 = nv.unwrap();
+            let mut chain: HashSet<Inst> = HashSet::new();
+            if let InstData::Branch { cond, .. } = f.inst_data(term) {
+                if let Some(ci) = def_inst(f, *cond) {
+                    chain.insert(ci);
+                    let mut d = f.inst_data(ci).clone();
+                    d.for_each_arg_mut(|v| {
+                        if let Some(oi) = def_inst(f, *v) {
+                            chain.insert(oi);
+                        }
+                    });
+                }
+            }
+            let list = f.block_insts_mut(latch);
+            let mut pos = list.len() - 1;
+            while pos > 0 && chain.contains(&list[pos - 1]) {
+                pos -= 1;
+            }
+            list.insert(pos, ni);
+            let header = l.header;
+            with_args_to(f, latch, header, |a| {
+                if a.len() > k && a[k] == n {
+                    a[k] = n2
+                }
+            });
+            changed = true;
+        }
+    }
+    changed
+}
+
+/// Late pass: constants that the target can only use from a register (XOR masks,
+/// multiplier operands, stored values, wide compare operands) are loaded once,
+/// ahead of the outermost enclosing loop, instead of on every iteration.
+fn hoist_consts(f: &mut IrFunction) -> bool {
+    let cfg = Cfg::new(f);
+    let uses = analyze_uses(f, &cfg);
+    let mut loops = find_loops(f, &cfg);
+    loops.sort_by_key(|l| std::cmp::Reverse(l.blocks.len()));
+    let mut changed = false;
+    let mut moved: HashSet<Inst> = HashSet::new();
+    for l in &loops {
+        let outside: Vec<Block> =
+            cfg.preds[l.header.index()].iter().copied().filter(|p| !l.blocks.contains(p)).collect();
+        if outside.len() != 1 {
+            continue;
+        }
+        let pre = outside[0];
+        for &b in &cfg.rpo {
+            if !l.blocks.contains(&b) {
+                continue;
+            }
+            let old = f.block_insts(b).to_vec();
+            let mut keep = Vec::with_capacity(old.len());
+            for i in old {
+                let mut hoist = false;
+                if let (InstData::Iconst(c), Some(v)) = (f.inst_data(i), f.inst_result(i)) {
+                    let c = *c;
+                    let wide = f.value_type(v).width() == Width::W16;
+                    hoist = !moved.contains(&i)
+                        && uses.users(v).iter().any(|&u| match f.inst_data(u) {
+                            InstData::Binary { op: BinOp::Xor, .. } => {
+                                let lo = c & 0xFF;
+                                let hi = (c >> 8) & 0xFF;
+                                (lo != 0 && lo != 0xFF) || (wide && hi != 0 && hi != 0xFF)
+                            }
+                            InstData::Binary { op: BinOp::Mul, .. } => c > 0 && (c & (c - 1)) != 0,
+                            InstData::Store { val, .. } | InstData::StoreSlot { val, .. } | InstData::HwWrite { val, .. } => {
+                                *val == v && (c & 0xFF != 0 || (wide && (c >> 8) & 0xFF != 0))
+                            }
+                            InstData::Icmp { .. } => wide && (c >> 8) & 0xFF != 0,
+                            _ => false,
+                        });
+                }
+                if hoist {
+                    let list = f.block_insts_mut(pre);
+                    let pos = list.len() - 1;
+                    list.insert(pos, i);
+                    moved.insert(i);
+                    changed = true;
+                } else {
+                    keep.push(i);
+                }
+            }
+            *f.block_insts_mut(b) = keep;
+        }
+    }
+    changed
+}
+
 // ----------------------------------------------------------------------------------
 // Driver
 // ----------------------------------------------------------------------------------
@@ -1698,5 +1868,11 @@ pub fn run(f: IrFunction, level: u8) -> IrFunction {
         f = cleanup(f);
     }
     check(&f, "licm");
+    if sink_iv_increments(&mut f) {
+        check(&f, "sink");
+    }
+    if hoist_consts(&mut f) {
+        check(&f, "hoist-consts");
+    }
     f
 }

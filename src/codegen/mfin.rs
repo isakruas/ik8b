@@ -587,9 +587,31 @@ fn layout(mf: &mut MFunc) {
         if !is_test || real_len(&hb.insts) > 5 {
             continue;
         }
-        // Only when H is a loop header reached by this back edge (H placed
-        // before this block) or H directly follows as the loop test.
-        if hi > i {
+        // Only for a genuine while-loop test: the back edge i -> H closes a
+        // natural loop and exactly one arm of H's branch leaves that loop.
+        let mut in_loop: HashSet<usize> = HashSet::new();
+        in_loop.insert(hi);
+        let mut work = vec![i];
+        while let Some(x) = work.pop() {
+            if in_loop.insert(x) {
+                for (p, pb) in blocks.iter().enumerate() {
+                    if let Some(last) = pb.insts.last() {
+                        if last.successors().contains(&blocks[x].label) {
+                            work.push(p);
+                        }
+                    }
+                }
+            }
+        }
+        if in_loop.contains(&0) && hi != 0 {
+            continue; // not a natural loop (reached the entry without passing H)
+        }
+        let arms: Vec<bool> = hb
+            .insts
+            .last()
+            .map(|l| l.successors().iter().map(|s| index.get(s).map_or(false, |x| in_loop.contains(x))).collect())
+            .unwrap_or_default();
+        if arms.iter().filter(|a| **a).count() != 1 {
             continue;
         }
         let copy = hb.insts.clone();
@@ -621,7 +643,55 @@ fn layout(mf: &mut MFunc) {
             Some(MI::Br { t, f, .. }) | Some(MI::BrSkip { t, f, .. }) => {
                 let fi = index.get(f).copied().filter(|&x| !placed[x]);
                 let ti = index.get(t).copied().filter(|&x| !placed[x]);
-                fi.or(ti)
+                match (fi, ti) {
+                    (Some(fx), Some(tx)) => {
+                        // If one arm flows into the other (if-then shape), the
+                        // arm goes first and the join follows it.
+                        let reaches = |from: usize, to: usize| -> bool {
+                            let mut seen: HashSet<usize> = HashSet::new();
+                            let mut work = vec![from];
+                            while let Some(x) = work.pop() {
+                                if x == to {
+                                    return true;
+                                }
+                                if x == b || placed[x] || !seen.insert(x) || seen.len() > 48 {
+                                    continue;
+                                }
+                                if let Some(last) = blocks[x].insts.last() {
+                                    for l in last.successors() {
+                                        if let Some(&y) = index.get(&l) {
+                                            work.push(y);
+                                        }
+                                    }
+                                }
+                            }
+                            false
+                        };
+                        // An arm that is a pure forwarding stub (edge copies then
+                        // a jump) stands for the block it jumps to.
+                        let join = |mut x: usize| -> usize {
+                            for _ in 0..3 {
+                                match blocks[x].insts.last() {
+                                    Some(MI::Jmp(l)) => match index.get(l) {
+                                        Some(&y) if y != x => x = y,
+                                        _ => break,
+                                    },
+                                    _ => break,
+                                }
+                            }
+                            x
+                        };
+                        let (jf, jt) = (join(fx), join(tx));
+                        let t_to_f = reaches(tx, fx) || (jf != tx && jf != fx && reaches(tx, jf));
+                        let f_to_t = reaches(fx, tx) || (jt != fx && jt != tx && reaches(fx, jt));
+                        if t_to_f && !f_to_t {
+                            Some(tx)
+                        } else {
+                            Some(fx)
+                        }
+                    }
+                    _ => fi.or(ti),
+                }
             }
             _ => None,
         };

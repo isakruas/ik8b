@@ -233,6 +233,7 @@ pub fn compile_program(
         if is_main {
             insert_string_inits(&mut mf, str_data);
         }
+        super::mopt::run(&mut mf);
 
         let mut nspills = 0u32;
         let alloc = {

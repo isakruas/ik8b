@@ -260,6 +260,113 @@ fn word_immediates(mf: &mut MFunc, feat: &Features) -> bool {
     changed
 }
 
+fn flags_dead_after(insts: &[MI], i: usize) -> bool {
+    // Z/N/V/S may be redefined (dec, inc, logic ops) while C survives.
+    let mut znvs_redefined = false;
+    for inst in &insts[i + 1..] {
+        match inst {
+            MI::Br { cc, .. } | MI::BrIf(cc, _) => {
+                if !(znvs_redefined && (1..=4).contains(&cc.bit)) {
+                    return false;
+                }
+                if matches!(inst, MI::Br { .. }) {
+                    return true;
+                }
+                continue;
+            }
+            MI::R1(Op1::Inc | Op1::Dec, _) | MI::RR(Op2::And | Op2::Or | Op2::Eor, ..) | MI::RI(OpI::Andi | OpI::Ori, ..) => {
+                znvs_redefined = true;
+                continue;
+            }
+            _ => {}
+        }
+        if inst.reads_flags() {
+            return false;
+        }
+        if matches!(inst, MI::BrSkip { .. } | MI::Label(_)) || inst.kills_flags() || inst.is_terminator() {
+            return true;
+        }
+    }
+    true
+}
+
+fn mentions_word(inst: &MI, p: Unit) -> bool {
+    let (l, h) = (lo(p), hi(p));
+    let mut hit = false;
+    inst.operands(&mut |o| match o {
+        Opnd::Byte(b, _, _) => hit |= b.norm() == l || b.norm() == h,
+        Opnd::Word(u, _, _) => hit |= lo(u) == l || hi(u) == l,
+    });
+    if let MI::Call { uses, clobbers, .. } = inst {
+        for r in [l, h] {
+            if let Some(n) = r.phys() {
+                hit |= uses.contains(&n) || (clobbers >> n) & 1 == 1;
+            }
+        }
+    }
+    hit || matches!(inst, MI::Raw { .. } | MI::ParCopy(_) | MI::TailJmp { .. } | MI::Lpm(..))
+}
+
+/// `ld r, P ; ... ; adiw P, 1`  ->  `ld r, P+`   (likewise for stores), and
+/// `sbiw P, 1 ; ld r, P`        ->  `ld r, -P`.
+fn auto_increment(mf: &mut MFunc) -> bool {
+    let mut changed = false;
+    let mut i = 0;
+    while i < mf.insts.len() {
+        let (p, other) = match &mf.insts[i] {
+            MI::Ld(d, p, PMode::Plain) => (*p, *d),
+            MI::St(p, PMode::Plain, s) => (*p, *s),
+            MI::Ldd(d, p, 0) => (*p, *d),
+            MI::Std(p, 0, s) => (*p, *s),
+            _ => {
+                i += 1;
+                continue;
+            }
+        };
+        if !is_phys_word(p) || other.norm() == lo(p) || other.norm() == hi(p) {
+            i += 1;
+            continue;
+        }
+        let set_mode = |inst: &mut MI, m: PMode| {
+            *inst = match inst.clone() {
+                MI::Ld(d, p, _) | MI::Ldd(d, p, 0) => MI::Ld(d, p, m),
+                MI::St(p, _, s) | MI::Std(p, 0, s) => MI::St(p, m, s),
+                x => x,
+            }
+        };
+        // post-increment
+        let mut j = i + 1;
+        let mut fused = false;
+        while j < mf.insts.len() {
+            let inst = &mf.insts[j];
+            if matches!(inst, MI::Adiw(q, 1) if *q == p) {
+                if flags_dead_after(&mf.insts, j) {
+                    mf.insts.remove(j);
+                    set_mode(&mut mf.insts[i], PMode::PostInc);
+                    fused = true;
+                }
+                break;
+            }
+            if matches!(inst, MI::Label(_) | MI::Keep(_)) || inst.is_terminator() || mentions_word(inst, p) {
+                break;
+            }
+            j += 1;
+        }
+        // pre-decrement
+        if !fused && i > 0 {
+            if matches!(&mf.insts[i - 1], MI::Sbiw(q, 1) if *q == p) && flags_dead_after(&mf.insts, i - 1) {
+                set_mode(&mut mf.insts[i], PMode::PreDec);
+                mf.insts.remove(i - 1);
+                changed = true;
+                continue;
+            }
+        }
+        changed |= fused;
+        i += 1;
+    }
+    changed
+}
+
 /// Peephole driver. `two_way` is true once blocks are laid out but branches
 /// are still in two-way form.
 pub fn run(mf: &mut MFunc, feat: &Features, _two_way: bool) {
@@ -267,6 +374,9 @@ pub fn run(mf: &mut MFunc, feat: &Features, _two_way: bool) {
         let mut changed = mra::dce(mf);
         changed |= compare_elim(mf, feat);
         changed |= word_immediates(mf, feat);
+        if feat.adiw {
+            changed |= auto_increment(mf);
+        }
         if !changed {
             break;
         }
