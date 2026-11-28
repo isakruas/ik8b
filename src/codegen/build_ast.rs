@@ -1041,6 +1041,19 @@ impl<'a> Lower<'a> {
                         .ok_or_else(|| "fixed-point routine returned void".to_string());
                 }
                 let bop = bin_op(op).ok_or_else(|| format!("unsupported binary op '{}'", op))?;
+                // Pointer arithmetic is in element units: `$p + $i` on a `ptr ram u16`
+                // advances by 2 * $i bytes.
+                let mut r = r;
+                if (op == "+" || op == "-")
+                    && matches!(self.expr_ty(left, None), IrType::Ptr { .. })
+                    && !matches!(self.expr_ty(right, None), IrType::Ptr { .. })
+                {
+                    let esz = self.pointee_ty(left).bytes().max(1) as i64;
+                    if esz > 1 {
+                        let k = self.b.iconst(esz, ty);
+                        r = self.b.binary(BinOp::Mul, r, k, ty);
+                    }
+                }
                 Ok(self.b.binary(bop, l, r, ty))
             }
             Expr::UnaryOp { op, expr } => {
