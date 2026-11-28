@@ -193,6 +193,13 @@ fn lower_function(
 
     lo.lower_block(body)?;
 
+    if ret_ty != "void" && !ret_ty.is_empty() && !always_returns(body) {
+        lo.warnings.push(format!(
+            "function '{}' can reach its end without a `return`; it then returns 0",
+            name
+        ));
+    }
+
     // A fall-through end with no explicit return: emit a void/zero return.
     if !lo.b.is_filled(lo.b.current_block()) {
         let rv = lo.ret_ty_default();
@@ -203,7 +210,21 @@ fn lower_function(
     Ok(lo.b.finalize())
 }
 
+/// Whether every path through `stmts` ends in `return` or an endless loop.
+fn always_returns(stmts: &[Stmt]) -> bool {
+    stmts.iter().rev().find(|s| !matches!(s, Stmt::Line(_))).map_or(false, |s| match s {
+        Stmt::Return { .. } | Stmt::LoopInfinite { .. } => true,
+        Stmt::Conditional { then_block, else_block: Some(e), .. } => always_returns(then_block) && always_returns(e),
+        Stmt::Switch { cases, default: Some(d), .. } => {
+            always_returns(d) && cases.iter().all(|(_, b)| always_returns(b))
+        }
+        _ => false,
+    }) || stmts.iter().any(|s| matches!(s, Stmt::Return { .. } | Stmt::LoopInfinite { .. }))
+}
+
 struct Lower<'a> {
+    /// Source line of the statement being lowered (0 = unknown).
+    line: usize,
     b: Builder,
     info: &'a ProgramInfo,
     ret_ty: IrType,
@@ -226,6 +247,7 @@ struct Lower<'a> {
 impl<'a> Lower<'a> {
     fn new(name: &str, ret_ty: IrType, info: &'a ProgramInfo) -> Self {
         Lower {
+            line: 0,
             b: Builder::new(name, ret_ty),
             info,
             ret_ty,
@@ -428,13 +450,28 @@ impl<'a> Lower<'a> {
                 self.b.seal_block(cont);
                 self.b.switch_to_block(cont);
             }
-            self.lower_stmt(s)?;
+            if let Err(e) = self.lower_stmt(s) {
+                return Err(self.at_line(e));
+            }
         }
         Ok(())
     }
 
+    /// Appends the current source line to an error that does not carry one yet.
+    fn at_line(&self, e: String) -> String {
+        if self.line == 0 || e.contains(" line ") || e.contains("\n") {
+            e
+        } else {
+            format!("{} (line {})", e, self.line)
+        }
+    }
+
     fn lower_stmt(&mut self, s: &Stmt) -> Result<(), String> {
         match s {
+            Stmt::Line(l) => {
+                self.line = *l;
+                Ok(())
+            }
             Stmt::VarDecl { name, ty, expr, .. } => {
                 self.var_decl.insert(name.clone(), ty.clone());
                 let it = IrType::from_decl(ty);
@@ -1237,6 +1274,19 @@ impl<'a> Lower<'a> {
         }
         let ety = self.elem_ty(base);
         let elem_size = ety.bytes().max(1);
+        if let (Some(decl), Expr::Literal(k)) = (self.var_decl.get(&name), index) {
+            let len = decl
+                .split_once('[')
+                .and_then(|(_, r)| r.trim_end_matches(']').trim().parse::<i64>().ok());
+            if let Some(len) = len {
+                if (*k as i64) < 0 || (*k as i64) >= len {
+                    return Err(format!(
+                        "Semantic Error: index {} is out of bounds for '{}' (length {}) in function '{}'",
+                        k, name, len, self.fn_name
+                    ));
+                }
+            }
+        }
 
         // Base address: a named array is slot-backed; a pointer variable holds an address.
         let base_addr = if self.slot_backed.contains(&name) || self.var_decl.get(&name).map_or(false, |d| d.contains('[')) {
@@ -1314,6 +1364,19 @@ impl<'a> Lower<'a> {
         }
 
         let param_tys = self.info.fn_params.get(name).cloned();
+        if let Some(p) = &param_tys {
+            if p.len() != args.len() {
+                return Err(format!(
+                    "Semantic Error: '{}' takes {} argument{}, but {} {} given in function '{}'",
+                    name,
+                    p.len(),
+                    if p.len() == 1 { "" } else { "s" },
+                    args.len(),
+                    if args.len() == 1 { "was" } else { "were" },
+                    self.fn_name
+                ));
+            }
+        }
         let mut avals = Vec::with_capacity(args.len());
         for (i, a) in args.iter().enumerate() {
             // `@spm`'s first operand is the SPMCSR *address*, which the backend needs

@@ -507,6 +507,7 @@ fn collect_calls_stmt(stmt: &Stmt, out: &mut HashSet<String>) {
             }
         }
         Stmt::ExprStmt { expr } => collect_calls_expr(expr, out),
+        Stmt::Line(_) => {}
     }
 }
 
