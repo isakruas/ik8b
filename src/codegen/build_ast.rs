@@ -356,6 +356,16 @@ impl<'a> Lower<'a> {
         IrType::U8
     }
 
+    /// Whether `e` is pointer-valued (a pointer variable, an address-of, or
+    /// pointer +/- integer), for element-scaled pointer arithmetic.
+    fn is_ptr_expr(&self, e: &Expr) -> bool {
+        match e {
+            Expr::VarRef(name) => self.var_decl.get(name).map_or(false, |d| d.starts_with("ptr ")),
+            Expr::BinOp { left, op, .. } if op == "+" || op == "-" => self.is_ptr_expr(left),
+            _ => false,
+        }
+    }
+
     /// Pointee type of a pointer-valued expression (for `*p`).
     fn pointee_ty(&self, ptr: &Expr) -> IrType {
         match ptr {
@@ -1045,8 +1055,8 @@ impl<'a> Lower<'a> {
                 // advances by 2 * $i bytes.
                 let mut r = r;
                 if (op == "+" || op == "-")
-                    && matches!(self.expr_ty(left, None), IrType::Ptr { .. })
-                    && !matches!(self.expr_ty(right, None), IrType::Ptr { .. })
+                    && self.is_ptr_expr(left)
+                    && !self.is_ptr_expr(right)
                 {
                     let esz = self.pointee_ty(left).bytes().max(1) as i64;
                     if esz > 1 {
