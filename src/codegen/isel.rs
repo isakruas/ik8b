@@ -394,6 +394,38 @@ impl<'a> Isel<'a> {
 
     /// Byte `i` of `v` as a register byte or constant, looking through
     /// constants and width casts.
+    /// Byte `i` of `v` when `bv` would find it constant (no side effects).
+    fn kbyte(&self, v: Value, i: usize) -> Option<u8> {
+        if let Some(k) = self.kval(v) {
+            return Some((k >> (8 * i)) as u8);
+        }
+        match self.def(v) {
+            Some(InstData::Cast { op: CastOp::Zext, arg }) if self.nb(*arg) == 1 => {
+                if i == 0 { self.kbyte(*arg, 0) } else { Some(0) }
+            }
+            Some(InstData::Cast { op: CastOp::Trunc, arg }) if i == 0 => self.kbyte(*arg, 0),
+            Some(&InstData::Binary { op: BinOp::Shl, lhs, rhs })
+                if self.nb(v) == 2 && self.nb(lhs) == 2 && self.kval(rhs) == Some(8) =>
+            {
+                if i == 0 { Some(0) } else { self.kbyte(lhs, 0) }
+            }
+            Some(&InstData::Binary { op: BinOp::Mul, lhs, rhs })
+                if self.nb(v) == 2 && self.nb(lhs) == 2 && self.kval(rhs) == Some(256) =>
+            {
+                if i == 0 { Some(0) } else { self.kbyte(lhs, 0) }
+            }
+            Some(&InstData::Binary { op: BinOp::Shr, lhs, rhs })
+                if self.nb(v) == 2
+                    && self.nb(lhs) == 2
+                    && self.kval(rhs) == Some(8)
+                    && !self.ty(v).is_signed() =>
+            {
+                if i == 0 { self.kbyte(lhs, 1) } else { Some(0) }
+            }
+            _ => None,
+        }
+    }
+
     fn bv(&mut self, v: Value, i: usize) -> BV {
         if let Some(k) = self.kval(v) {
             return BV::K((k >> (8 * i)) as u8);
@@ -403,6 +435,25 @@ impl<'a> Isel<'a> {
                 if i == 0 { self.bv(*arg, 0) } else { BV::K(0) }
             }
             Some(InstData::Cast { op: CastOp::Trunc, arg }) if i == 0 => self.bv(*arg, 0),
+            // Whole-byte shifts of 16-bit values are just byte renamings.
+            Some(&InstData::Binary { op: BinOp::Shl, lhs, rhs })
+                if self.nb(v) == 2 && self.nb(lhs) == 2 && self.kval(rhs) == Some(8) =>
+            {
+                if i == 0 { BV::K(0) } else { self.bv(lhs, 0) }
+            }
+            Some(&InstData::Binary { op: BinOp::Mul, lhs, rhs })
+                if self.nb(v) == 2 && self.nb(lhs) == 2 && self.kval(rhs) == Some(256) =>
+            {
+                if i == 0 { BV::K(0) } else { self.bv(lhs, 0) }
+            }
+            Some(&InstData::Binary { op: BinOp::Shr, lhs, rhs })
+                if self.nb(v) == 2
+                    && self.nb(lhs) == 2
+                    && self.kval(rhs) == Some(8)
+                    && !self.ty(v).is_signed() =>
+            {
+                if i == 0 { self.bv(lhs, 1) } else { BV::K(0) }
+            }
             _ => {
                 let u = self.unit(v);
                 BV::R(B(u, i == 1))
@@ -895,6 +946,12 @@ impl<'a> Isel<'a> {
                     && !matches!(self.def(r), Some(InstData::Cast { .. }))
                     && !matches!(self.def(l), Some(InstData::Cast { .. }))
                 {
+                    std::mem::swap(&mut l, &mut r);
+                }
+                // Prefer the operand with known-constant bytes on the right, where
+                // they fold away.
+                let kb = |me: &Self, v: Value| (0..n).filter(|&i| me.kbyte(v, i).is_some()).count();
+                if self.kval(l).is_none() && self.kval(r).is_none() && kb(self, l) > kb(self, r) {
                     std::mem::swap(&mut l, &mut r);
                 }
                 self.copy_into(d, l);
@@ -1406,6 +1463,29 @@ impl<'a> Isel<'a> {
             return;
         }
         let mut k = k;
+        if k == 7 {
+            let z = self.zero_reg();
+            if left {
+                // x << 7 == (x << 8) >> 1: rotate through the carry.
+                self.e(MI::R1(Op1::Lsr, h));
+                self.e(MI::R1(Op1::Ror, l));
+                self.e(MI::mov(h, l));
+                self.e(MI::mov(l, z));
+                self.e(MI::R1(Op1::Ror, l));
+            } else {
+                // x >> 7 == (x << 1) >> 8.
+                self.e(MI::RR(Op2::Add, l, l));
+                self.e(MI::RR(Op2::Adc, h, h));
+                self.e(MI::mov(l, h));
+                if signed {
+                    self.e(MI::RR(Op2::Sbc, h, h));
+                } else {
+                    self.e(MI::mov(h, z));
+                    self.e(MI::RR(Op2::Adc, h, h));
+                }
+            }
+            return;
+        }
         if left {
             if k >= 8 {
                 self.e(MI::mov(h, l));
