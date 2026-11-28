@@ -391,6 +391,56 @@ impl IrFunction {
         result
     }
 
+    // ---- mutation helpers (used by the mid-end passes) ----
+
+    /// Creates an instruction that is not yet attached to any block.
+    pub fn create_inst(&mut self, data: InstData, ty: IrType) -> (Inst, Option<Value>) {
+        let inst = Inst(self.insts.len() as u32);
+        let has_result = !matches!(ty, IrType::Void) && !data.is_terminator();
+        self.insts.push(data);
+        let result = if has_result {
+            Some(self.make_value(ty, ValueDef::Result(inst)))
+        } else {
+            None
+        };
+        self.inst_result.push(result);
+        (inst, result)
+    }
+
+    /// Keeps only the block parameters whose `keep` flag is set. Callers must drop
+    /// the matching arguments from every predecessor terminator.
+    pub fn retain_block_params(&mut self, block: Block, keep: &[bool]) {
+        let old = std::mem::take(&mut self.blocks[block.index()].params);
+        let mut new = Vec::new();
+        for (k, v) in old.into_iter().enumerate() {
+            if keep[k] {
+                self.value_def[v.index()] = ValueDef::Param(block, new.len() as u32);
+                new.push(v);
+            }
+        }
+        self.blocks[block.index()].params = new;
+    }
+
+    /// Direct access to a block's instruction list.
+    pub fn block_insts_mut(&mut self, block: Block) -> &mut Vec<Inst> {
+        &mut self.blocks[block.index()].insts
+    }
+
+    pub fn num_insts(&self) -> usize {
+        self.insts.len()
+    }
+
+    /// Copies every stack slot of `other` into `self`, returning the index offset.
+    pub fn import_stack_slots(&mut self, other: &IrFunction) -> u32 {
+        let base = self.stack_slots.len() as u32;
+        for s in &other.stack_slots {
+            let mut d = s.clone();
+            d.name = format!("{}.{}", other.name, d.name);
+            self.stack_slots.push(d);
+        }
+        base
+    }
+
     // ---- accessors ----
 
     pub fn num_blocks(&self) -> usize {

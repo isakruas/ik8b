@@ -232,7 +232,7 @@ impl CodeGenerator {
         let mut ir_funcs: HashMap<String, function::IrFunction> = HashMap::new();
         for f in lowered {
             let name = f.name.clone();
-            ir_funcs.insert(name, opt::optimize(f));
+            ir_funcs.insert(name, mid::run(f, 2));
         }
 
         // Allocate RAM string literals (`$str:`) in SRAM (initialized by @main at startup),

@@ -26,6 +26,7 @@ mod function;
 mod builder;
 mod build_ast;
 mod opt;
+mod mid;
 mod print;
 mod mir;
 mod isel;
@@ -67,7 +68,7 @@ pub fn emit_ir_text(ast: &[ASTNode]) -> Result<String, String> {
     let funcs = build_ast::lower_program(ast, &wanted, &mut Vec::new())?;
     let mut s = String::new();
     for f in funcs {
-        let f = opt::optimize(f);
+        let f = mid::run(f, 2);
         s.push_str(&print::print_function(&f));
         s.push('\n');
     }
