@@ -118,4 +118,8 @@ pub struct CodeGenerator {
     /// Non-fatal diagnostics collected during lowering (e.g. implicit narrowing).
     /// Exposed so front ends (CLI, IDE) decide how to present them.
     pub warnings: Vec<String>,
+    /// Assembly listing of the last compiled program (`--emit asm`).
+    pub listing: String,
+    /// Clear all of SRAM at startup instead of only the compiler's static data.
+    pub zero_all_sram: bool,
 }

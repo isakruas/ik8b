@@ -131,6 +131,8 @@ pub enum Emit {
     Hex,
     /// SSA intermediate representation, printed to stdout (no HEX written).
     Ir,
+    /// Assembly listing of the generated code, printed to stdout.
+    Asm,
 }
 
 /// Parsed options for the `build` / `run` paths.
@@ -346,7 +348,8 @@ fn parse_compile_args(args: &[String], start: usize) -> Result<CompileOpts, Stri
                 emit = match args.get(idx).map(String::as_str) {
                     Some("hex") => Emit::Hex,
                     Some("ir") => Emit::Ir,
-                    _ => return Err("--emit expects 'hex' or 'ir'".to_string()),
+                    Some("asm") => Emit::Asm,
+                    _ => return Err("--emit expects 'hex', 'ir' or 'asm'".to_string()),
                 };
             }
             "--simulate" => {
@@ -550,6 +553,10 @@ fn run_compile(opts: CompileOpts) -> ! {
             process::exit(1);
         }
     };
+    if emit == Emit::Asm {
+        print!("{}", codegen.listing);
+        process::exit(0);
+    }
     
     // 4. Resolve Labels
     // A `boot <addr>` program is located at the Boot Loader Section start.

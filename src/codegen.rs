@@ -26,11 +26,14 @@ mod function;
 mod builder;
 mod build_ast;
 mod opt;
-mod coloring;
-mod regalloc;
-mod spill;
-mod emit_avr;
 mod print;
+mod mir;
+mod isel;
+mod mra;
+mod mfin;
+mod mpeep;
+mod mrt;
+mod backend;
 
 mod model;
 mod emitter;

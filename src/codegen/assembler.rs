@@ -265,54 +265,72 @@ pub fn resolve_labels_for(
     // When the target is farther, fall back to the 2-word absolute JMP/CALL. Sizing is
     // iterated to a fixpoint because promoting one jump shifts every later address. Flips
     // are monotonic (short -> long only), which guarantees termination.
-    let mut is_long = vec![false; n];
+    // `is_long[idx]` is the relaxation level of a branch:
+    //   RJMP/RCALL: 0 = short, 1 = JMP/CALL.
+    //   BRBS/BRBC:  0 = short (±63 words), 1 = inverted branch over RJMP,
+    //               2 = inverted branch over JMP.
+    let mut is_long = vec![0u8; n];
+    let size_of = |inst: &Pass1Inst, lvl: u8| -> i64 {
+        match inst {
+            Pass1Inst::Label(_) => 0,
+            Pass1Inst::Op(_) | Pass1Inst::DataWord(_) => 1,
+            Pass1Inst::BrbsL(_, _) | Pass1Inst::BrbcL(_, _) => 1 + lvl as i64,
+            Pass1Inst::RJumpL(_) | Pass1Inst::RCallL(_) => 1 + lvl as i64,
+            Pass1Inst::FnAddr16(_, _) | Pass1Inst::FlashAddr16(_, _) => 2,
+            Pass1Inst::JmpAbsL(_) => 2,
+        }
+    };
+    let mut label_addresses: HashMap<String, i64> = HashMap::new();
     loop {
-        let mut label_addresses: HashMap<String, i64> = HashMap::new();
+        label_addresses.clear();
         let mut addr: i64 = 0;
         for (idx, inst) in instructions.iter().enumerate() {
-            match inst {
-                Pass1Inst::Label(name) => { label_addresses.insert(name.clone(), addr); }
-                Pass1Inst::Op(_) | Pass1Inst::BrbsL(_, _) | Pass1Inst::BrbcL(_, _) | Pass1Inst::DataWord(_) => addr += 1,
-                Pass1Inst::RJumpL(_) | Pass1Inst::RCallL(_) => addr += if is_long[idx] { 2 } else { 1 },
-                Pass1Inst::FnAddr16(_, _) | Pass1Inst::FlashAddr16(_, _) => addr += 2, // Two LDI instructions
-                Pass1Inst::JmpAbsL(_) => addr += 2, // fixed 2-word JMP
-            }
+            if let Pass1Inst::Label(name) = inst { label_addresses.insert(name.clone(), addr); }
+            addr += size_of(inst, is_long[idx]);
         }
         let mut changed = false;
         let mut addr: i64 = 0;
         for (idx, inst) in instructions.iter().enumerate() {
             match inst {
-                Pass1Inst::Label(_) => {}
-                Pass1Inst::Op(_) | Pass1Inst::BrbsL(_, _) | Pass1Inst::BrbcL(_, _) | Pass1Inst::DataWord(_) => addr += 1,
                 Pass1Inst::RJumpL(label) | Pass1Inst::RCallL(label) => {
-                    if !is_long[idx] && !wrap_relative {
+                    if is_long[idx] == 0 && !wrap_relative {
                         let target = label_addr(&label_addresses, label)?;
                         let offset = target - (addr + 1);
                         if offset < -2048 || offset > 2047 {
-                            is_long[idx] = true;
+                            is_long[idx] = 1;
                             changed = true;
                         }
                     }
-                    addr += if is_long[idx] { 2 } else { 1 };
                 }
-                Pass1Inst::FnAddr16(_, _) | Pass1Inst::FlashAddr16(_, _) => addr += 2,
-                Pass1Inst::JmpAbsL(_) => addr += 2,
+                Pass1Inst::BrbsL(_, label) | Pass1Inst::BrbcL(_, label) => {
+                    let target = label_addr(&label_addresses, label)?;
+                    if is_long[idx] == 0 {
+                        let offset = target - (addr + 1);
+                        if offset < -64 || offset > 63 {
+                            is_long[idx] = 1;
+                            changed = true;
+                        }
+                    } else if is_long[idx] == 1 && !wrap_relative {
+                        let offset = target - (addr + 2);
+                        if offset < -2048 || offset > 2047 {
+                            is_long[idx] = 2;
+                            changed = true;
+                        }
+                    }
+                }
+                _ => {}
             }
+            addr += size_of(inst, is_long[idx]);
         }
         if !changed { break; }
     }
 
     // Final label addresses with settled instruction sizes.
-    let mut label_addresses: HashMap<String, i64> = HashMap::new();
+    label_addresses.clear();
     let mut addr: i64 = 0;
     for (idx, inst) in instructions.iter().enumerate() {
-        match inst {
-            Pass1Inst::Label(name) => { label_addresses.insert(name.clone(), addr); }
-            Pass1Inst::Op(_) | Pass1Inst::BrbsL(_, _) | Pass1Inst::BrbcL(_, _) | Pass1Inst::DataWord(_) => addr += 1,
-            Pass1Inst::RJumpL(_) | Pass1Inst::RCallL(_) => addr += if is_long[idx] { 2 } else { 1 },
-            Pass1Inst::FnAddr16(_, _) | Pass1Inst::FlashAddr16(_, _) => addr += 2,
-            Pass1Inst::JmpAbsL(_) => addr += 2,
-        }
+        if let Pass1Inst::Label(name) = inst { label_addresses.insert(name.clone(), addr); }
+        addr += size_of(inst, is_long[idx]);
     }
 
     let mut final_opcodes = Vec::new();
@@ -336,7 +354,7 @@ pub fn resolve_labels_for(
             }
             Pass1Inst::RJumpL(label) => {
                 let target = label_addr(&label_addresses, label)?;
-                if is_long[idx] {
+                if is_long[idx] != 0 {
                     let k = (target + word_origin) as u32;
                     final_opcodes.push(0x940C | ((((k >> 17) & 0x1F) as u16) << 4) | ((k >> 16) & 0x01) as u16); // JMP
                     final_opcodes.push((k & 0xFFFF) as u16);
@@ -352,7 +370,7 @@ pub fn resolve_labels_for(
             }
             Pass1Inst::RCallL(label) => {
                 let target = label_addr(&label_addresses, label)?;
-                if is_long[idx] {
+                if is_long[idx] != 0 {
                     let k = (target + word_origin) as u32;
                     final_opcodes.push(0x940E | ((((k >> 17) & 0x1F) as u16) << 4) | ((k >> 16) & 0x01) as u16); // CALL
                     final_opcodes.push((k & 0xFFFF) as u16);
@@ -366,19 +384,34 @@ pub fn resolve_labels_for(
                     addr += 1;
                 }
             }
-            Pass1Inst::BrbsL(sreg_bit, label) => {
+            Pass1Inst::BrbsL(sreg_bit, label) | Pass1Inst::BrbcL(sreg_bit, label) => {
                 let target = label_addr(&label_addresses, label)?;
-                let offset = target - (addr + 1);
-                let offset_bits = (offset as u16) & 0x7F;
-                final_opcodes.push(0xF000 | (offset_bits << 3) | (*sreg_bit as u16));
-                addr += 1;
-            }
-            Pass1Inst::BrbcL(sreg_bit, label) => {
-                let target = label_addr(&label_addresses, label)?;
-                let offset = target - (addr + 1);
-                let offset_bits = (offset as u16) & 0x7F;
-                final_opcodes.push(0xF400 | (offset_bits << 3) | (*sreg_bit as u16));
-                addr += 1;
+                let set = matches!(inst, Pass1Inst::BrbsL(_, _));
+                let base = |set: bool| -> u16 { if set { 0xF000 } else { 0xF400 } };
+                match is_long[idx] {
+                    0 => {
+                        let offset = target - (addr + 1);
+                        final_opcodes.push(base(set) | (((offset as u16) & 0x7F) << 3) | (*sreg_bit as u16));
+                        addr += 1;
+                    }
+                    1 => {
+                        // inverted branch skips the RJMP
+                        final_opcodes.push(base(!set) | (1 << 3) | (*sreg_bit as u16));
+                        let mut offset = target - (addr + 2);
+                        if wrap_relative && !(-2048..=2047).contains(&offset) {
+                            offset = offset.rem_euclid(flash_words as i64);
+                        }
+                        final_opcodes.push(0xC000 | ((offset as u16) & 0x0FFF));
+                        addr += 2;
+                    }
+                    _ => {
+                        final_opcodes.push(base(!set) | (2 << 3) | (*sreg_bit as u16));
+                        let k = (target + word_origin) as u32;
+                        final_opcodes.push(0x940C | ((((k >> 17) & 0x1F) as u16) << 4) | ((k >> 16) & 0x01) as u16);
+                        final_opcodes.push((k & 0xFFFF) as u16);
+                        addr += 3;
+                    }
+                }
             }
             Pass1Inst::FnAddr16(target_reg, label) => {
                 // Resolve the function's WORD address for ICALL via Z.
