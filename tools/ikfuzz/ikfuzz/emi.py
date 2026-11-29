@@ -127,7 +127,9 @@ def _walk(fn: Func, points: List[_Point], donors: List):
             points.append(_Point(lst, i, set(vis), fn))
             if not (isinstance(s, Forever) and s.final):
                 donors.append((fn, s))
-            for b in _bodies(s):
+            # The final halt loop must stay empty: the simulators detect the
+            # end of the program as a jump to itself.
+            for b in ([] if isinstance(s, Forever) and s.final else _bodies(s)):
                 inner = set(vis)
                 if isinstance(s, Range):
                     inner.add(id(s.var))
