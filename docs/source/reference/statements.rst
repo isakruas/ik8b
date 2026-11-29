@@ -22,6 +22,31 @@ in full in :doc:`memory`. In summary:
 A declaration always names a storage space, gives the variable an explicit type,
 and supplies an initialiser.
 
+Scope
+-----
+
+Every block (a function body, a branch, a ``switch`` case, a loop body) is a
+scope. A variable is visible from its declaration to the end of the block that
+declares it, including nested blocks. A range loop's induction variable belongs
+to the loop body.
+
+* Redeclaring a name that is visible (a parameter, a file-scope variable, a
+  variable of an enclosing block, or the loop's induction variable) is a
+  compile error. ik has no shadowing.
+* Sibling blocks may reuse a name, even with a different type: each
+  declaration is a distinct variable.
+
+.. code-block:: text
+
+   ? $mode == 1 {
+       ram mut $t: u8 = 1        # one variable
+   } : {
+       ram mut $t: u16 = 500     # another one: fine
+   }
+   loop 0..4 -> $i {
+       ram mut $i: u8 = 0        # error: $i is already declared
+   }
+
 Assignment
 ==========
 

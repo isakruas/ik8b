@@ -84,10 +84,6 @@ for mcu in "${MCUS[@]}"; do
 
         out=$("$IK8B_BIN" sim "tests/$name.hex" --mcu "$mcu" --limit $limit --dump 2>&1 || true)
         rm -f "tests/$name.hex"
-        if echo "$out" | grep -q "HEX overflows flash"; then
-            mcu_skip=$((mcu_skip+1))
-            continue
-        fi
         if echo "$out" | grep -q "DID NOT HALT"; then
             mcu_fail=$((mcu_fail+1))
             overall_fail=$((overall_fail+1))

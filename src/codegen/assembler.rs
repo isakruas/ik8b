@@ -416,8 +416,16 @@ pub fn resolve_labels_for(
                 }
             }
             Pass1Inst::FnAddr16(target_reg, label) => {
-                // Resolve the function's WORD address for ICALL via Z.
-                let word_addr = (label_addr(&label_addresses, label)? + word_origin) as u16;
+                // Resolve the function's WORD address for ICALL via Z. A 16-bit
+                // function pointer reaches the first 64K words (128 KB) only.
+                let w = label_addr(&label_addresses, label)? + word_origin;
+                if w > 0xFFFF {
+                    return Err(format!(
+                        "Memory Error: the address of '{}' (flash byte 0x{:X}) is taken, but it lies beyond the first 128 KB of flash, which a 16-bit function pointer cannot reach",
+                        label, w * 2
+                    ));
+                }
+                let word_addr = w as u16;
                 let lo = (word_addr & 0xFF) as u8;
                 let hi = ((word_addr >> 8) & 0xFF) as u8;
                 let d_lo = (*target_reg - 16) as u16;
@@ -429,8 +437,16 @@ pub fn resolve_labels_for(
                 addr += 2;
             }
             Pass1Inst::FlashAddr16(target_reg, label) => {
-                // Resolve the label's BYTE address (word_addr * 2) for LPM via Z.
-                let byte_addr = ((label_addr(&label_addresses, label)? + word_origin) as u16).wrapping_mul(2);
+                // Resolve the label's BYTE address (word_addr * 2) for LPM via Z,
+                // which addresses the first 64 KB of flash only.
+                let b = (label_addr(&label_addresses, label)? + word_origin) * 2;
+                if b > 0xFFFF {
+                    return Err(format!(
+                        "Memory Error: flash data {} lies at flash byte 0x{:X}, beyond the first 64 KB that a flash pointer (LPM) can address",
+                        flash_label_name(label), b
+                    ));
+                }
+                let byte_addr = b as u16;
                 let lo = (byte_addr & 0xFF) as u8;
                 let hi = ((byte_addr >> 8) & 0xFF) as u8;
                 let d_lo = (*target_reg - 16) as u16;
@@ -447,11 +463,38 @@ pub fn resolve_labels_for(
     Ok(final_opcodes)
 }
 
+/// A readable name for a flash data label in a diagnostic.
+fn flash_label_name(label: &str) -> String {
+    if let Some(rest) = label.strip_prefix("$fdata:") {
+        // `$fdata:<fn>:<var>:<bytes>`
+        let mut it = rest.split(':');
+        let (f, v) = (it.next().unwrap_or(""), it.next().unwrap_or(""));
+        return format!("of flash array '{}' in '{}'", v.split('#').next().unwrap_or(v), f);
+    }
+    if let Some(s) = label.strip_prefix("$fstr:") {
+        let short: String = s.chars().take(24).collect();
+        return format!("of flash string \"{}{}\"", short, if s.chars().count() > 24 { "..." } else { "" });
+    }
+    format!("'{}'", label)
+}
+
 /// Encodes machine words as Intel HEX records.
 ///
 /// Output contract:
 /// - Data records use 16-byte payloads (8 words) except possibly final partial record.
 /// - Addresses are byte addresses, little-endian payload per AVR word order.
+/// Intel HEX for a byte image starting at address 0 (an EEPROM `.eep` file).
+pub fn generate_intel_hex_bytes(bytes: &[u8]) -> String {
+    let mut hex = String::new();
+    for (k, chunk) in bytes.chunks(16).enumerate() {
+        hex.push_str(&make_hex_record((k * 16) as u16, chunk));
+        hex.push('\n');
+    }
+    hex.push_str(&make_eof_record());
+    hex.push('\n');
+    hex
+}
+
 pub fn generate_intel_hex(opcodes: &[u16]) -> String {
     generate_intel_hex_at(opcodes, 0)
 }
@@ -541,6 +584,31 @@ pub(super) fn make_eof_record() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn flash_data_beyond_64k_is_an_error_not_a_wrapped_address() {
+        // 0x8000 words of code put the data label at byte 0x10000.
+        let mut insts = vec![Pass1Inst::FlashAddr16(30, "$fstr:hi".into())];
+        insts.extend(std::iter::repeat(Pass1Inst::Op(0)).take(0x8000 - 2));
+        insts.push(Pass1Inst::Label("$fstr:hi".into()));
+        insts.push(Pass1Inst::DataWord(0x6968));
+        let e = resolve_labels_for(&insts, 0, 0x20000).unwrap_err();
+        assert!(e.contains("beyond the first 64 KB"), "{}", e);
+        // One word lower it still resolves, to byte 0xFFFE.
+        insts.remove(1);
+        let w = resolve_labels_for(&insts, 0, 0x20000).unwrap();
+        assert_eq!((w[0], w[1]), (0xEFEE, 0xEFFF));
+    }
+
+    #[test]
+    fn function_pointer_beyond_128k_is_an_error() {
+        let mut insts = vec![Pass1Inst::FnAddr16(30, "@far".into())];
+        insts.extend(std::iter::repeat(Pass1Inst::Op(0)).take(0x10000 - 2));
+        insts.push(Pass1Inst::Label("@far".into()));
+        insts.push(Pass1Inst::Op(0x9508));
+        let e = resolve_labels_for(&insts, 0, 0x20000).unwrap_err();
+        assert!(e.contains("beyond the first 128 KB"), "{}", e);
+    }
 
     #[test]
     fn peephole_preserves_two_word_sts_address_operands() {

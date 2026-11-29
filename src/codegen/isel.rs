@@ -115,6 +115,8 @@ pub struct Ctx<'a> {
     /// Clobber masks of already-compiled callees.
     pub clobbers: &'a HashMap<String, u32>,
     pub ret_addr_bytes: u8,
+    /// The target's classic EEPROM controller registers, if it has one.
+    pub eeprom: Option<crate::devices::EepromRegs>,
 }
 
 pub struct Selected {
@@ -356,7 +358,7 @@ impl<'a> Isel<'a> {
         match self.def(v)? {
             InstData::Iconst(c) => Some(if self.nb(v) == 1 { (*c as u16) & 0xFF } else { *c as u16 }),
             InstData::StackAddr(s) => self.static_slot(*s),
-            InstData::SymbolAddr(name) if name.starts_with("$str:") => {
+            InstData::SymbolAddr(name) if name.starts_with("$str:") || name.starts_with("$glob:") || name.starts_with("$eep:") => {
                 self.cx.str_data.get(name).copied()
             }
             InstData::Cast { op, arg } => {
@@ -643,7 +645,7 @@ impl<'a> Isel<'a> {
                     if name.starts_with('@') {
                         self.e(MI::LabelAddr { d: u, sym: name.clone(), byte: false });
                         self.mf.remat.insert(u, RematSrc::Label { sym: name, byte: false });
-                    } else if name.starts_with("$fstr:") {
+                    } else if name.starts_with("$fstr:") || name.starts_with("$fdata:") {
                         self.e(MI::LabelAddr { d: u, sym: name.clone(), byte: true });
                         self.mf.remat.insert(u, RematSrc::Label { sym: name, byte: true });
                     } else {
@@ -2100,17 +2102,15 @@ impl<'a> Isel<'a> {
                 }
             }
             Space::Eeprom => {
-                self.ensure_eeprom()?;
+                let r = self.ensure_eeprom()?;
                 let p = self.addr_unit(addr);
                 for i in 0..n {
                     if i == 1 {
                         self.add_const(p, 2, 1);
                     }
-                    self.e(MI::Raw { words: vec![0x99F9, 0xCFFE], uses: vec![], defs: vec![] });
-                    self.e(MI::Out(0x22, hi(p)));
-                    self.e(MI::Out(0x21, lo(p)));
-                    self.e(MI::Sbi(0x1F, 0));
-                    self.e(MI::In(B(d, i == 1), 0x20));
+                    self.eeprom_address(r, p);
+                    self.e(MI::Sbi(r.eecr, 0)); // EERE
+                    self.e(MI::In(B(d, i == 1), r.eedr));
                 }
             }
         }
@@ -2139,13 +2139,26 @@ impl<'a> Isel<'a> {
         }
     }
 
-    fn ensure_eeprom(&self) -> Result<(), String> {
+    fn ensure_eeprom(&self) -> Result<crate::devices::EepromRegs, String> {
         if !self.cx.feat.eeprom_classic {
             return Err(
                 "Memory Error: EEPROM access is not supported on AVRxt/AVRxm/AVRrc architecture cores".to_string(),
             );
         }
-        Ok(())
+        self.cx
+            .eeprom
+            .ok_or_else(|| "Memory Error: this device has no EEPROM controller the compiler can drive".to_string())
+    }
+
+    /// Waits for any EEPROM write in progress, then loads EEAR with `p`.
+    fn eeprom_address(&mut self, r: crate::devices::EepromRegs, p: Unit) {
+        // sbic EECR, EEPE ; rjmp .-4
+        let sbic = 0x9900 | ((r.eecr as u16) << 3) | 1;
+        self.e(MI::Raw { words: vec![sbic, 0xCFFE], uses: vec![], defs: vec![] });
+        if let Some(h) = r.eearh {
+            self.e(MI::Out(h, hi(p)));
+        }
+        self.e(MI::Out(r.eearl, lo(p)));
     }
 
     fn load_via(&mut self, d: Unit, n: usize, t: Unit, q: u8) {
@@ -2214,19 +2227,28 @@ impl<'a> Isel<'a> {
                 }
             },
             Space::Eeprom => {
-                self.ensure_eeprom()?;
+                let r = self.ensure_eeprom()?;
                 let srcs: Vec<B> = (0..n).map(|i| self.reg(val, i)).collect();
                 let p = self.addr_unit(addr);
+                let t = self.cx.feat.scratch();
                 for (i, s) in srcs.into_iter().enumerate() {
                     if i == 1 {
                         self.add_const(p, 2, 1);
                     }
-                    self.e(MI::Raw { words: vec![0x99F9, 0xCFFE], uses: vec![], defs: vec![] });
-                    self.e(MI::Out(0x22, hi(p)));
-                    self.e(MI::Out(0x21, lo(p)));
-                    self.e(MI::Out(0x20, s));
-                    self.e(MI::Sbi(0x1F, 2));
-                    self.e(MI::Sbi(0x1F, 1));
+                    self.eeprom_address(r, p);
+                    self.e(MI::Out(r.eedr, s));
+                    // EEPE must follow EEMPE within four cycles: hold interrupts
+                    // off across the pair, then restore the I flag as it was.
+                    // in t, SREG ; cli ; sbi EECR, EEMPE ; sbi EECR, EEPE ; out SREG, t
+                    let sbi = |b: u16| 0x9A00 | ((r.eecr as u16) << 3) | b;
+                    let words = vec![
+                        0xB000 | (0x3F & 0x0F) | ((0x3F & 0x30) << 5) | ((t as u16) << 4),
+                        0x94F8,
+                        sbi(2),
+                        sbi(1),
+                        0xB800 | (0x3F & 0x0F) | ((0x3F & 0x30) << 5) | ((t as u16) << 4),
+                    ];
+                    self.e(MI::Raw { words, uses: vec![], defs: vec![t] });
                 }
             }
             Space::Flash => {
@@ -2643,12 +2665,17 @@ impl<'a> Isel<'a> {
                 // the resumed context reloads what it needs.
                 let mut all: Vec<u8> = (2..=27).collect();
                 all.extend([30, 31, 0]);
-                self.e(MI::Raw {
-                    words: vec![
-                        0x93CF, // push r28
-                        0x93DF, // push r29
-                        0x938F, // push r24 (resume address, low byte)
-                        0x939F, // push r25
+                let mut words = vec![
+                    0x93CF, // push r28
+                    0x93DF, // push r29
+                    0x938F, // push r24 (resume address, low byte)
+                    0x939F, // push r25
+                ];
+                if self.cx.ret_addr_bytes == 3 {
+                    // 22-bit PC: RET pops a third (most significant) byte.
+                    words.extend([0x2400, 0x920F]); // eor r0, r0 ; push r0
+                }
+                words.extend([
                         0xB78D, // in  r24, SPL
                         0x9381, // st  Z+, r24
                         0xB78E, // in  r24, SPH
@@ -2656,7 +2683,9 @@ impl<'a> Isel<'a> {
                         0xBFBE, // out SPH, r27
                         0xBFAD, // out SPL, r26
                         0x9508, // ret
-                    ],
+                ]);
+                self.e(MI::Raw {
+                    words,
                     uses: vec![24, 25, 26, 27, 30, 31],
                     defs: all,
                 });

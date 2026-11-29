@@ -33,10 +33,8 @@
         0 -> $ok
     }
 
-    # 3. EEPROM mutable (eeprom mut) - Declared and compiled
-    # Reserves 3 bytes of persistent storage space.
-    eeprom mut $config_u8: u8 = 42
-    eeprom mut $config_u16: u16 = 30000
+    # (EEPROM variables are covered by test_eeprom_vars, which needs a part
+    # with a classic EEPROM controller.)
 
     # Force success status into R16 by storing into an SRAM array
     ram mut $res_arr: u8[1] = 0

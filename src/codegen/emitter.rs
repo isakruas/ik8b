@@ -31,6 +31,7 @@ impl CodeGenerator {
             warnings: Vec::new(),
             listing: String::new(),
             zero_all_sram: false,
+            eeprom_image: Vec::new(),
         }
     }
 

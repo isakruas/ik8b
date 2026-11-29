@@ -830,10 +830,12 @@ fn simplify(f: &mut IrFunction, inst: Inst, uses: &Uses, out: &mut Vec<Inst>) ->
                     }
                     if let Some(c) = cr {
                         let c = wrap(c, oty);
-                        if (0..=255).contains(&c) {
+                        // Range of the zero-extended operand: a bool is only 0 or 1.
+                        let top = if ta == IrType::Bool { 1 } else { 255 };
+                        if (0..=top).contains(&c) {
                             let k = mk(f, out, InstData::Iconst(wrap(c, ta)), ta);
                             return Action::Replace(InstData::Icmp { cond, lhs: a, rhs: k });
-                        } else if c > 255 {
+                        } else if c > top {
                             let r = matches!(cond, Cond::Lt | Cond::Le | Cond::Ne);
                             return Action::Replace(InstData::Iconst(r as i64));
                         }
@@ -1926,13 +1928,32 @@ fn hoist_consts(f: &mut IrFunction) -> bool {
 // ----------------------------------------------------------------------------------
 
 fn cleanup(mut f: IrFunction) -> IrFunction {
+    let tv = super::interp::tv_enabled();
     for _ in 0..12 {
         let a = instcombine(&mut f);
+        if tv {
+            check(&f, "instcombine");
+        }
         let b = gvn(&mut f);
+        if tv {
+            check(&f, "gvn");
+        }
         let c = dce(&mut f);
+        if tv {
+            check(&f, "dce");
+        }
         let p = !skip("thread-paths") && thread_paths(&mut f, opt_level());
+        if tv {
+            check(&f, "thread-paths");
+        }
         let t = !skip("thread") && thread_jumps(&mut f);
+        if tv {
+            check(&f, "thread");
+        }
         f = opt::optimize(f);
+        if tv {
+            check(&f, "opt");
+        }
         if !a && !b && !c && !t && !p {
             break;
         }
@@ -1947,6 +1968,7 @@ fn check(f: &IrFunction, stage: &str) {
     if let Err(e) = verify(f) {
         panic!("internal error: IR verification failed after {}: {}\n{}", stage, e, super::print::print_function(f));
     }
+    super::interp::tv_check(f, stage);
 }
 
 /// Set when `@main` may run more than once (it is called or its address is taken),
@@ -1968,6 +1990,7 @@ fn opt_level() -> u8 {
 /// Scalar cleanup (levels 1 and up).
 fn prepare(f: IrFunction, level: u8) -> IrFunction {
     let mut f = opt::optimize(f);
+    check(&f, "opt");
     if level == 0 {
         return f;
     }
@@ -3270,6 +3293,7 @@ pub fn run_program(funcs: Vec<IrFunction>) -> HashMap<String, IrFunction> {
         })
     });
     MAIN_REENTERED.store(reentered, std::sync::atomic::Ordering::Relaxed);
+    super::interp::tv_begin(&funcs);
     let mut map: HashMap<String, IrFunction> = HashMap::new();
     let mut names: Vec<String> = Vec::new();
     for f in funcs {

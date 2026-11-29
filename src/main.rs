@@ -179,12 +179,14 @@ fn run_sim_hex(args: &[String]) -> ! {
     let mut irq_init: Vec<u8> = Vec::new();
     let mut irq_at: Vec<(u8, u64)> = Vec::new();
     let mut irq_every: Vec<(u8, u64)> = Vec::new();
-    let mut peek: Option<u32> = None;
+    let mut peek: Vec<u32> = Vec::new();
     let mut peek_len: u32 = 1;
+    let mut pokes: Vec<(u32, u8)> = Vec::new();
+    let mut eeprom_file: Option<String> = None;
 
     let bad = |msg: &str| -> ! {
         eprintln!("--sim-hex: {}", msg);
-        eprintln!("Usage: ik8b --sim-hex <file.hex> --mcu <device> [--trace] [--limit N] [--dump] [--peek ADDR] [--peek-len N]");
+        eprintln!("Usage: ik8b --sim-hex <file.hex> --mcu <device> [--trace] [--limit N] [--dump] [--peek ADDR] [--peek-len N] [--poke ADDR=VAL] [--eeprom FILE.eep]");
         process::exit(1);
     };
 
@@ -216,11 +218,23 @@ fn run_sim_hex(args: &[String]) -> ! {
             }
             "--peek" => {
                 i += 1;
-                peek = Some(args.get(i).and_then(|s| parse_u32(s)).unwrap_or_else(|| bad("--peek expects a data address")));
+                peek.push(args.get(i).and_then(|s| parse_u32(s)).unwrap_or_else(|| bad("--peek expects a data address")));
+            }
+            "--poke" => {
+                i += 1;
+                let pv = args.get(i).and_then(|s| {
+                    let (a, v) = s.split_once('=')?;
+                    Some((parse_u32(a)?, u8::try_from(parse_u32(v)?).ok()?))
+                });
+                pokes.push(pv.unwrap_or_else(|| bad("--poke expects ADDR=VAL (data address, byte value)")));
             }
             "--peek-len" => {
                 i += 1;
                 peek_len = args.get(i).and_then(|s| s.parse().ok()).unwrap_or_else(|| bad("--peek-len expects a byte count"));
+            }
+            "--eeprom" => {
+                i += 1;
+                eeprom_file = Some(args.get(i).cloned().unwrap_or_else(|| bad("--eeprom expects an .eep file")));
             }
             other if !other.starts_with('-') && hexfile.is_none() => hexfile = Some(other.to_string()),
             other => bad(&format!("unexpected argument '{}'", other)),
@@ -254,7 +268,17 @@ fn run_sim_hex(args: &[String]) -> ! {
         eprintln!("--sim-hex: failed to load '{}': {}", hex, e);
         process::exit(1);
     }
+    if let Some(eep) = &eeprom_file {
+        if let Err(e) = ik8bvm::hw::load_eeprom_hex(&mut vm, eep) {
+            eprintln!("--sim-hex: failed to load EEPROM image '{}': {}", eep, e);
+            process::exit(1);
+        }
+    }
 
+    // Preset data-space bytes (opaque program inputs for differential testing).
+    for &(a, v) in &pokes {
+        vm.write_data(a, v);
+    }
     for v in irq_init {
         vm.raise_interrupt(v);
     }
@@ -262,6 +286,7 @@ fn run_sim_hex(args: &[String]) -> ! {
     let mut every_next: Vec<(u8, u64, u64)> = irq_every.iter().map(|&(v, p)| (v, p, p)).collect();
 
     let mut executed: u64 = 0;
+    let mut min_sp: u16 = vm.sp;
     while vm.running {
         for ev in &mut at_pending {
             if !ev.2 && executed >= ev.1 {
@@ -277,6 +302,7 @@ fn run_sim_hex(args: &[String]) -> ! {
         }
         vm.step();
         executed += 1;
+        min_sp = min_sp.min(vm.sp);
         if max_instr > 0 && executed >= max_instr {
             break;
         }
@@ -297,7 +323,7 @@ fn run_sim_hex(args: &[String]) -> ! {
         }
         println!("PC=0x{:06X} SP=0x{:04X} SREG=0x{:02X}", vm.pc, vm.sp, vm.sreg);
     }
-    if let Some(addr) = peek {
+    for &addr in &peek {
         for k in 0..peek_len.max(1) {
             let a = addr + k;
             println!("MEM[0x{:04X}] = 0x{:02X}", a, vm.read_data(a));
@@ -306,6 +332,8 @@ fn run_sim_hex(args: &[String]) -> ! {
     // Machine-readable summary parsed by the benchmark/test harnesses.
     println!("Instructions = {}", executed);
     println!("Cycles = {}", vm.cycles);
+    // Lowest stack pointer reached: the stack high-water mark of the run.
+    println!("MinSP = 0x{:04X}", min_sp);
     if vm.running && max_instr > 0 && executed >= max_instr {
         // Stopped on the instruction cap, not a clean halt: R16 is meaningless.
         println!("SIMULATION DID NOT HALT: reached the {}-instruction limit (likely an infinite loop).", max_instr);
@@ -587,6 +615,18 @@ fn run_compile(opts: CompileOpts) -> ! {
     
     // 4b. Device memory-budget check + usage report.
     let prog_bytes = opcodes.len() as u32 * 2;
+    // An image that does not fit the part's flash cannot be programmed (and on
+    // parts up to 8 KB, wrapping RJMP/RCALL offsets would hide the overflow).
+    if device.flash_size > 0 && boot_origin_bytes + prog_bytes > device.flash_size {
+        eprintln!(
+            "Compilation Error: Memory Error: the program needs {} bytes of flash{}; '{}' has {} bytes",
+            prog_bytes,
+            if boot_origin_bytes > 0 { format!(" from 0x{:X}", boot_origin_bytes) } else { String::new() },
+            device.name,
+            device.flash_size
+        );
+        process::exit(1);
+    }
     let sram_bytes = codegen.sram_used() as u32;
     let eeprom_bytes = codegen.eeprom_used() as u32;
 
@@ -675,6 +715,20 @@ fn run_compile(opts: CompileOpts) -> ! {
             process::exit(1);
         }
     }
+    // EEPROM variables: their initial values go to an `.eep` image next to the
+    // HEX, programmed into the EEPROM together with the flash.
+    let eep_file = eep_path(&output_file);
+    if codegen.eeprom_image.is_empty() {
+        let _ = fs::remove_file(&eep_file);
+    } else {
+        match fs::write(&eep_file, codegen::generate_intel_hex_bytes(&codegen.eeprom_image)) {
+            Ok(_) => println!("EEPROM image: {}", eep_file),
+            Err(e) => {
+                eprintln!("Error writing EEPROM image {}: {}", eep_file, e);
+                process::exit(1);
+            }
+        }
+    }
 
     if sim.simulate {
         println!("Starting simulation...");
@@ -702,6 +756,11 @@ fn run_compile(opts: CompileOpts) -> ! {
         vm.sp = sp;
         vm.trace = sim.trace;
         ik8bvm::hw::load_hex(&mut vm, &output_file).expect("Failed to load hex into VM");
+        for (k, &b) in codegen.eeprom_image.iter().enumerate() {
+            if k < vm.eeprom.len() {
+                vm.eeprom[k] = b;
+            }
+        }
 
         for &vec in &sim.irq_init {
             vm.raise_interrupt(vec);
@@ -760,6 +819,14 @@ fn run_compile(opts: CompileOpts) -> ! {
     }
 
     process::exit(0);
+}
+
+/// `out.hex` -> `out.eep` (the EEPROM image written beside the program).
+fn eep_path(hex: &str) -> String {
+    match hex.strip_suffix(".hex") {
+        Some(stem) => format!("{}.eep", stem),
+        None => format!("{}.eep", hex),
+    }
 }
 
 fn make_progress_bar(used: u32, total: u32) -> String {

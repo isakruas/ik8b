@@ -21,8 +21,19 @@ grammar and the compiler are correct.
                           | targetStatement
                           | CompileTimeCondition
                           | ConstDeclaration
+                          | FileScopeDeclaration
                           | FunctionDeclaration
                           | IsrDeclaration
+                          | BootStatement
+   
+   (* A file-scope variable: a "ram" or "flash" scalar, array or pointer
+      declaration outside any function, with a compile-time constant (or
+      "&@function") initialiser. "eeprom" and "str" are not allowed here. *)
+   FileScopeDeclaration ::= PointerDeclaration
+                          | ScalarDeclaration
+   
+   (* Places a bootloader at the given flash byte address. *)
+   BootStatement        ::= "boot" Number
    
    ImportStatement      ::= "import" Identifier
    
@@ -36,7 +47,7 @@ grammar and the compiler are correct.
         - "const"  "NAME" ...  a plain value constant (bit mask, command word,
                                feature flag); a "NAME" reference folds to the
                                immediate value. *)
-   ConstDeclaration     ::= "const" ( RegisterIdentifier | ConstIdentifier ) ":" PrimitiveType "=" Number
+   ConstDeclaration     ::= "const" ( RegisterIdentifier | ConstIdentifier ) ":" PrimitiveType "=" [ "-" ] Number
    
    FunctionDeclaration  ::= FunctionIdentifier [ "(" [ ParameterList ] ")" ] [ "->" Type ] Block
    

@@ -232,7 +232,10 @@ impl<'a> Lexer<'a> {
                     }
                 }
                 tokens.push(Token { kind: TokenKind::Str(s), line: self.line });
-            } else if c.is_digit(10) || (c == '-' && self.source[self.idx..].chars().nth(1).map_or(false, |ch| ch.is_digit(10))) {
+            } else if c.is_digit(10) {
+                // A literal never carries a sign: `-` is always lexed as a symbol
+                // above, so `-5` is unary minus applied to `5` (and `$a -5` is a
+                // subtraction, not two adjacent operands).
                 // Numeric Literals: matches base-10 decimals or base-16 hexadecimals (starting with 0x)
                 let mut val_str = String::new();
                 if self.source[self.idx..].starts_with("0x") {
@@ -247,10 +250,6 @@ impl<'a> Lexer<'a> {
                         }
                     }
                 } else {
-                    if c == '-' {
-                        val_str.push('-');
-                        self.idx += 1;
-                    }
                     while let Some(ch) = self.source[self.idx..].chars().next() {
                         if ch.is_digit(10) {
                             val_str.push(ch);

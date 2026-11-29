@@ -39,6 +39,16 @@ import std/conv
     ? $cbuf[0] != 48 { 0 -> $ok } # '0'
     ? $cbuf[1] != 0 { 0 -> $ok }
 
+    # -32768: its negation does not fit in i16 (found by ikfuzz stdcheck)
+    @itoa(-32768, &$cbuf[0])
+    ? $cbuf[0] != 45 { 0 -> $ok } # '-'
+    ? $cbuf[1] != 51 { 0 -> $ok } # '3'
+    ? $cbuf[2] != 50 { 0 -> $ok } # '2'
+    ? $cbuf[3] != 55 { 0 -> $ok } # '7'
+    ? $cbuf[4] != 54 { 0 -> $ok } # '6'
+    ? $cbuf[5] != 56 { 0 -> $ok } # '8'
+    ? $cbuf[6] != 0 { 0 -> $ok }
+
     # 4. utoa
     @utoa(6543, &$cbuf[0])
     ? $cbuf[0] != 54 { 0 -> $ok } # '6'

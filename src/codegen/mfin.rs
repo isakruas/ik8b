@@ -42,6 +42,9 @@ pub struct FinishEnv<'a> {
     /// Bytes of Y-relative frame to reserve (0 = no frame).
     pub frame_size: u16,
     pub ret_addr_bytes: u8,
+    /// A re-entrant caller keeps its frame pointer in Y across calls to this
+    /// function, so a `Precise` body that writes r28/r29 saves them.
+    pub preserve_y: bool,
 }
 
 pub struct Finished {
@@ -294,7 +297,18 @@ pub fn finish(mf: &mut MFunc, alloc: &Allocation, env: &FinishEnv) -> Finished {
     let mut pushes: u16 = 0;
 
     match env.conv {
-        Conv::Main | Conv::Precise => {}
+        Conv::Main => {}
+        Conv::Precise => {
+            let saved = if env.preserve_y && env.frame_size == 0 { written & mask(&[28, 29]) } else { 0 };
+            for r in 0..32u8 {
+                if saved & (1 << r) != 0 {
+                    pre.push(push(r));
+                    post.insert(0, pop(r));
+                    pushes += 1;
+                }
+            }
+            clobbers = written & !saved;
+        }
         Conv::Standard => {
             let mut saved = written & !std & !mask(&[0, 1]);
             if env.frame_size > 0 {

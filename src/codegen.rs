@@ -27,6 +27,7 @@ mod builder;
 mod build_ast;
 mod opt;
 pub mod mid;
+mod interp;
 mod mopt;
 mod print;
 mod mir;
@@ -45,7 +46,7 @@ mod assembler;
 // `resolve_labels`/`resolve_labels_at` are part of the library surface (the
 // IDE links them); inside the binary itself only `resolve_labels_for` is used.
 #[allow(unused_imports)]
-pub use assembler::{generate_intel_hex, generate_intel_hex_at, resolve_labels, resolve_labels_at, resolve_labels_for};
+pub use assembler::{generate_intel_hex, generate_intel_hex_at, generate_intel_hex_bytes, resolve_labels, resolve_labels_at, resolve_labels_for};
 
 pub use model::{CodeGenerator, Pass1Inst, TargetCore};
 
