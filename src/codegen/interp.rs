@@ -218,7 +218,7 @@ impl<'a> Interp<'a> {
             Some(f) => f,
             None => {
                 return match name {
-                    "@nop" | "@wdr" | "@sei" | "@cli" | "@break" | "@sleep" | "@burn" => Ok(None),
+                    "@nop" | "@wdr" | "@sei" | "@cli" | "@break" | "@sleep" | "@burn" | "@burn_loop" => Ok(None),
                     _ => Err(format!("call to unmodelled function {}", name)),
                 }
             }

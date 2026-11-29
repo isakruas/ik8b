@@ -27,7 +27,7 @@ use super::function::*;
 use super::isel::{self, Ctx, Features, SlotLoc};
 use super::mfin::{self, Conv, FinishEnv};
 use super::mir::{self, MFunc, B, MI, PMode, X};
-use super::model::{is_intrinsic_function, Pass1Inst};
+use super::model::{is_lowered_intrinsic, Pass1Inst};
 use super::mra::{self, AllocEnv};
 use super::mrt;
 use super::types::Space;
@@ -64,7 +64,7 @@ fn call_graph(funcs: &HashMap<String, IrFunction>) -> Graph {
                     InstData::Call { callee, .. } => {
                         if funcs.contains_key(callee) && !cs.contains(callee) {
                             cs.push(callee.clone());
-                        } else if !funcs.contains_key(callee) && !is_intrinsic_function(callee) && !cs.contains(callee) {
+                        } else if !funcs.contains_key(callee) && !is_lowered_intrinsic(callee) && !cs.contains(callee) {
                             cs.push(callee.clone());
                         }
                     }

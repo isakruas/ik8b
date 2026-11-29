@@ -55,6 +55,12 @@ pub(super) fn is_intrinsic_function(name: &str) -> bool {
     )
 }
 
+/// Intrinsics the front end introduces itself (never valid in source): the
+/// backend lowers them like `is_intrinsic_function` names.
+pub(super) fn is_lowered_intrinsic(name: &str) -> bool {
+    is_intrinsic_function(name) || name == "@burn_loop"
+}
+
 /// Symbolic instruction representation emitted during Phase 1 lowering.
 ///
 /// These pseudo-instructions hold symbolic label targets (e.g., function names, loop

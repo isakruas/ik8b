@@ -2616,12 +2616,21 @@ impl<'a> Isel<'a> {
                 if args.len() != 1 {
                     return Err("Intrinsic @burn expects exactly 1 argument".to_string());
                 }
-                if let Ok(cycles) = self.lit_arg(args, 0, "@burn") {
-                    if cycles > 0 {
-                        let words = burn_words(cycles as u32, self.cx.feat.adiw);
-                        self.e(MI::Raw { words, uses: vec![], defs: vec![] });
-                    }
-                } else if self.nb(args[0]) == 2 {
+                let cycles = self.lit_arg(args, 0, "@burn")?;
+                if cycles > 0 {
+                    let words = burn_words(cycles as u32, self.cx.feat.adiw);
+                    self.e(MI::Raw { words, uses: vec![], defs: vec![] });
+                }
+                Ok(true)
+            }
+            // Non-literal `@burn` operand (see build_ast): exactly 4 cycles per
+            // iteration, also when the operand has been folded to a constant.
+            "burn_loop" => {
+                no_result(result)?;
+                if args.len() != 1 {
+                    return Err("Intrinsic @burn expects exactly 1 argument".to_string());
+                }
+                if self.nb(args[0]) == 2 {
                     let u = self.whole(args[0]);
                     self.e(MI::ParCopy(vec![(Z, u)]));
                     let words = if self.cx.feat.adiw {
