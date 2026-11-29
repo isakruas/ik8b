@@ -829,7 +829,7 @@ impl<'a> Lower<'a> {
 
     /// Appends the current source line to an error that does not carry one yet.
     fn at_line(&self, e: String) -> String {
-        if self.line == 0 || e.contains(" line ") || e.contains("\n") {
+        if self.line == 0 || e.contains(" line ") || e.contains("(line ") || e.contains("\n") {
             e
         } else {
             format!("{} (line {})", e, self.line)
@@ -2448,6 +2448,14 @@ mod tests {
             "unexpected error: {}",
             err
         );
+    }
+
+    #[test]
+    fn nested_block_error_carries_its_line_once() {
+        // The error passes through the loop body's and the function body's
+        // statement lists; only the innermost one appends the line.
+        let err = lower_err("target atmega328p\n@main {\n    loop * {\n        break\n    }\n}\n");
+        assert_eq!(err.matches("(line 4)").count(), 1, "unexpected error: {}", err);
     }
 
     #[test]
