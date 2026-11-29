@@ -81,8 +81,8 @@ pub struct Cfg {
     pub blocks: Vec<(usize, usize)>,
     pub succs: Vec<Vec<usize>>,
     pub preds: Vec<Vec<usize>>,
-    /// Loop nesting depth per block.
-    pub depth: Vec<u32>,
+    /// Estimated execution frequency per block (entry = 1); see [`block_frequencies`].
+    pub freq: Vec<f64>,
 }
 
 pub fn build_cfg(mf: &MFunc) -> Cfg {
@@ -166,7 +166,54 @@ pub fn build_cfg(mf: &MFunc) -> Cfg {
             }
         }
     }
-    Cfg { blocks, succs, preds, depth }
+    let freq = block_frequencies(&succs, &preds, &depth);
+    Cfg { blocks, succs, preds, freq }
+}
+
+/// Static block-frequency estimate used to weight spill costs and copies.
+///
+/// Branch probabilities follow the usual static heuristics: an edge that leaves the
+/// innermost loop of its source is taken once every ten iterations, every other
+/// successor shares the rest evenly. The frequencies solve
+/// `freq(b) = [b is entry] + sum(freq(p) * prob(p -> b))` by Gauss–Seidel sweeps,
+/// clamped to `10^depth` so loops without an exit (`loop * { }`) stay finite.
+/// Unlike a bare `10^depth`, a cold path inside a loop weighs less than the hot one,
+/// so the allocator prefers to spill values that are only used there.
+fn block_frequencies(succs: &[Vec<usize>], preds: &[Vec<usize>], depth: &[u32]) -> Vec<f64> {
+    let n = succs.len();
+    let prob = |b: usize, s: usize| -> f64 {
+        let ss = &succs[b];
+        if ss.len() <= 1 {
+            return 1.0;
+        }
+        let exits = ss.iter().filter(|&&t| depth[t] < depth[b]).count();
+        if exits == 0 || exits == ss.len() {
+            return 1.0 / ss.len() as f64;
+        }
+        if depth[s] < depth[b] {
+            0.1 / exits as f64
+        } else {
+            0.9 / (ss.len() - exits) as f64
+        }
+    };
+    let cap: Vec<f64> = depth.iter().map(|&d| 10f64.powi(d.min(6) as i32)).collect();
+    let mut freq = vec![0f64; n];
+    for _ in 0..200 {
+        let mut delta = 0f64;
+        for b in 0..n {
+            let mut v = if b == 0 { 1.0 } else { 0.0 };
+            for &p in &preds[b] {
+                v += freq[p] * prob(p, b);
+            }
+            let v = v.min(cap[b]);
+            delta = delta.max((v - freq[b]).abs() / v.max(1e-9));
+            freq[b] = v;
+        }
+        if delta < 1e-4 {
+            break;
+        }
+    }
+    freq
 }
 
 // ---------------------------------------------------------------- liveness
@@ -476,7 +523,7 @@ pub fn allocate(mf: &mut MFunc, env: &mut AllocEnv) -> Result<Allocation, String
 
         // Class constraints and spill costs.
         for (bi, &(s, e)) in cfg.blocks.iter().enumerate() {
-            let w = 10f64.powi(cfg.depth[bi].min(4) as i32);
+            let w = cfg.freq[bi].max(1e-3);
             for i in s..e {
                 mf.insts[i].operands(&mut |o| {
                     let (u, cls, hi_byte) = match o {
@@ -495,7 +542,7 @@ pub fn allocate(mf: &mut MFunc, env: &mut AllocEnv) -> Result<Allocation, String
         // Interference.
         let (mut u, mut d, mut k) = (Vec::new(), Vec::new(), Vec::new());
         for (bi, &(s, e)) in cfg.blocks.iter().enumerate() {
-            let w = 10f64.powi(cfg.depth[bi].min(4) as i32);
+            let w = cfg.freq[bi].max(1e-3);
             let mut live = lv.live_out[bi].clone();
             for i in (s..e).rev() {
                 let inst = &mf.insts[i];
@@ -1014,7 +1061,11 @@ fn spill(
                             let n = pc_bytes(mf, d, sr);
                             let t = mf.new_unit(kind);
                             pinned.insert(t);
-                            load_into(mf, pinned, &mut pre_load, gs, t, n);
+                            // A source slot that no move of this copy overwrites can be
+                            // copied on its own, so its temporary dies at once; only
+                            // sources that are also destinations must all be read first.
+                            let at = if written.contains(&gs) { &mut pre_load } else { &mut pre_store };
+                            load_into(mf, pinned, at, gs, t, n);
                             for i in 0..n {
                                 slot_access(mf, env.feat, pinned, &mut pre_store, slots[gd].unwrap(), i as u16, B(t, i == 1), false);
                             }

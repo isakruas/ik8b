@@ -35,14 +35,17 @@ Give the compiler a source file. The device is taken from the file's mandatory
    Path of the Intel HEX output. Defaults to ``out.hex`` if omitted.
 
 ``-O0``, ``-O1``, ``-O2``, ``-O3``
-   Optimization level. ``-O2`` (the default) runs the whole optimizer: scalar
-   cleanup, whole-program inlining and the loop passes (rotation, induction
-   variable strength reduction, invariant hoisting). ``-O3`` favours speed over
+   Optimization level. ``-O1`` runs scalar cleanup, whole-program inlining of
+   functions called once and of tiny functions, promotion of local variables
+   and arrays whose address does not escape to registers, path-based jump
+   threading and the loop passes (rotation, induction variable strength
+   reduction, invariant hoisting, increment sinking). ``-O2`` (the default) adds
+   constant hoisting and larger threading budgets. ``-O3`` favours speed over
    size: on top of ``-O2`` it fully unrolls range loops with constant bounds and
    at most 8 iterations (when the unrolled body stays small) and inlines
-   callees up to about ten times larger than ``-O2`` does. ``-O1`` keeps the
-   scalar cleanup only, and ``-O0`` keeps just basic constant folding. Every
-   level goes through the same register allocator.
+   callees up to about ten times larger than ``-O2`` does. ``-O0`` keeps just
+   basic constant folding. Every level goes through the same register
+   allocator and machine peephole passes.
 
 ``--emit <hex|ir|asm>``
    What to produce: ``hex`` (the default) writes the Intel HEX image to ``-o``;
