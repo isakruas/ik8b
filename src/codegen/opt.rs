@@ -444,20 +444,41 @@ fn const_of(v: Value, g: &IrFunction) -> Option<i64> {
 }
 
 fn try_fold(data: &InstData, ty: IrType, g: &IrFunction) -> Option<i64> {
+    if matches!(data, InstData::Cast { .. }) {
+        // Casts of constants are rewritten by `remap_inst`.
+        return None;
+    }
+    fold_inst(data, ty, g, &|v| const_of(v, g))
+}
+
+/// Folds a pure instruction whose operands are all known: `known` gives the constant
+/// value of an operand (an `iconst`, or a value a caller has proven constant on some
+/// path, as jump threading does). Returns the result, wrapped to its type.
+pub(super) fn fold_inst(data: &InstData, ty: IrType, g: &IrFunction, known: &dyn Fn(Value) -> Option<i64>) -> Option<i64> {
     match data {
+        InstData::Cast { op, arg } => {
+            let at = g.value_type(*arg);
+            let x = known(*arg)?;
+            let x = match op {
+                CastOp::Trunc => x,
+                CastOp::Zext => fit(x, IrType::Int { width: at.width(), signed: false, frac: 0 }),
+                CastOp::Sext => fit(x, IrType::Int { width: at.width(), signed: true, frac: 0 }),
+            };
+            Some(fit(x, ty))
+        }
         InstData::Binary { op, lhs, rhs } => {
             // Constants are stored as written; bring each operand into its own
             // type's range first so signed division, shifts and compares see the
             // value the hardware would.
-            let l = fit(const_of(*lhs, g)?, g.value_type(*lhs));
-            let r = fit(const_of(*rhs, g)?, g.value_type(*rhs));
+            let l = fit(known(*lhs)?, g.value_type(*lhs));
+            let r = fit(known(*rhs)?, g.value_type(*rhs));
             // The operation runs in the result type (operands are reinterpreted).
             let (l, r) = if matches!(op, BinOp::Shl | BinOp::Shr) { (fit(l, ty), r) } else { (fit(l, ty), fit(r, ty)) };
             let res = fold_binary(*op, l, r, ty)?;
             Some(fit(res, ty))
         }
         InstData::Unary { op, arg } => {
-            let x = fit(const_of(*arg, g)?, g.value_type(*arg));
+            let x = fit(known(*arg)?, g.value_type(*arg));
             let res = match op {
                 UnOp::Neg => x.wrapping_neg(),
                 UnOp::Bnot => !x,
@@ -473,8 +494,8 @@ fn try_fold(data: &InstData, ty: IrType, g: &IrFunction) -> Option<i64> {
         }
         InstData::Icmp { cond, lhs, rhs } => {
             let lt = g.value_type(*lhs);
-            let l = fit(const_of(*lhs, g)?, lt);
-            let r = fit(const_of(*rhs, g)?, lt);
+            let l = fit(known(*lhs)?, lt);
+            let r = fit(known(*rhs)?, lt);
             let res = fold_icmp(*cond, l, r, lt);
             Some(if res { 1 } else { 0 })
         }

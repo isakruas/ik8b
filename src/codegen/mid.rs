@@ -37,7 +37,8 @@ use super::function::{
     BinOp, Block, CastOp, Cond, Inst, InstData, IrFunction, UnOp, Value, ValueDef,
 };
 use super::opt;
-use super::types::{IrType, Width};
+use super::function::StackSlot;
+use super::types::{IrType, Space, Width};
 use std::collections::{HashMap, HashSet};
 
 // ----------------------------------------------------------------------------------
@@ -189,7 +190,7 @@ fn args_to(f: &IrFunction, b: Block, target: Block) -> Option<Vec<Value>> {
 
 pub struct Cfg {
     pub rpo: Vec<Block>,
-    rpo_idx: Vec<usize>,
+    pub rpo_idx: Vec<usize>,
     pub preds: Vec<Vec<Block>>,
     idom: Vec<usize>,
 }
@@ -1929,8 +1930,10 @@ fn cleanup(mut f: IrFunction) -> IrFunction {
         let a = instcombine(&mut f);
         let b = gvn(&mut f);
         let c = dce(&mut f);
+        let p = !skip("thread-paths") && thread_paths(&mut f, opt_level());
+        let t = !skip("thread") && thread_jumps(&mut f);
         f = opt::optimize(f);
-        if !a && !b && !c {
+        if !a && !b && !c && !t && !p {
             break;
         }
     }
@@ -1945,6 +1948,10 @@ fn check(f: &IrFunction, stage: &str) {
         panic!("internal error: IR verification failed after {}: {}\n{}", stage, e, super::print::print_function(f));
     }
 }
+
+/// Set when `@main` may run more than once (it is called or its address is taken),
+/// so its static slots are not known to be zero on entry.
+pub static MAIN_REENTERED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// Global optimization level (`-O0` .. `-O3`); 2 by default.
 pub static OPT_LEVEL: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(2);
@@ -1964,15 +1971,28 @@ fn prepare(f: IrFunction, level: u8) -> IrFunction {
     if level == 0 {
         return f;
     }
+    set_thread_base(&f);
     f = cleanup(f);
     check(&f, "cleanup");
     f
 }
 
-/// Loop optimizer and late placement passes (level 2).
+/// Scalar promotion, the loop optimizer and late placement. -O1 runs promotion,
+/// rotation, induction-variable optimization, narrowing, invariant motion and
+/// increment sinking (with the inliner, path threading and the scalar cleanup this
+/// is the -O1 set of GCC: SRA, loop header copying, ivopts, LIM, sinking, inlining of
+/// functions called once, dominator-based threading). -O2 adds constant hoisting
+/// and larger threading budgets; -O3 adds unrolling and a larger inliner.
 fn finish(mut f: IrFunction, level: u8) -> IrFunction {
-    if level < 2 {
+    if level < 1 {
         return f;
+    }
+    // Locals whose address only reached now-inlined callees go back to SSA values.
+    let zero_init = f.name == "@main" && !MAIN_REENTERED.load(std::sync::atomic::Ordering::Relaxed);
+    if !skip("promote") && promote_slots(&mut f, zero_init) {
+        check(&f, "promote");
+        f = cleanup(f);
+        check(&f, "promote-cleanup");
     }
     // Hoist invariants first so address bases are visible to IV strength reduction.
     if !skip("licm0") && licm(&mut f) {
@@ -2005,6 +2025,18 @@ fn finish(mut f: IrFunction, level: u8) -> IrFunction {
     if !skip("sink") && sink_iv_increments(&mut f) {
         check(&f, "sink");
     }
+    if !skip("thread-late") {
+        THREAD_LATE.with(|c| c.set(true));
+        if thread_paths(&mut f, level) {
+            f = cleanup(f);
+        }
+        THREAD_LATE.with(|c| c.set(false));
+        check(&f, "thread-late");
+    }
+    if level < 2 {
+        // Constant hoisting trades size for speed in loops; it starts at -O2.
+        return f;
+    }
     if !skip("hoist") && hoist_consts(&mut f) {
         check(&f, "hoist-consts");
     }
@@ -2015,6 +2047,1088 @@ fn finish(mut f: IrFunction, level: u8) -> IrFunction {
 pub fn run(f: IrFunction, level: u8) -> IrFunction {
     let level = level.min(opt_level());
     finish(prepare(f, level), level)
+}
+
+// ----------------------------------------------------------------------------------
+// Jump threading
+// ----------------------------------------------------------------------------------
+//
+// A conditional branch is *threaded* along a path when the edge that enters the path
+// already decides it: the constants arriving on that edge, propagated through the
+// block parameters and pure instructions of the path, fold the condition. The path's
+// blocks are duplicated for that entry edge only, so the copy of the branch becomes
+// a jump (the next `opt::optimize` folds it) and the test disappears from that path.
+// This is the general, multi-block form (the "backward"/FSM threader of GCC, or
+// LLVM's jump threading extended to paths): the path may run through blocks whose own
+// branch is not decided, including a loop header, which is what turns a
+// `loop { switch $state ... $next -> $state }` state machine into direct jumps from
+// each case to the next case. Values defined on the path are reconnected to their
+// remaining uses with [`SsaBuilder`].
+//
+// Profitability, not a fixed shape, decides what is threaded: a path of any length
+// is taken when the instructions it duplicates fit the level's budget for the work
+// the copy saves on each execution (see `ThreadBudget` and `thread_paths`). Two
+// rounds run, as in GCC: an early one inside the scalar cleanup that does not cross
+// loop headers (the loop passes still need the loops' shape), and a late one after
+// the loop optimizer that may cross one header along its back edge. Crossing a
+// second header would thread one iteration into the next, i.e. unroll the loop. A
+// threading that would make the CFG irreducible (a cycle with two entries) is
+// undone: every later pass relies on natural loops.
+
+/// One threading opportunity: the edge `src` → `blocks[0]` (successor `slot` of
+/// `src`'s terminator) decides the branch that ends `blocks.last()`.
+struct ThreadPath {
+    src: Block,
+    slot: usize,
+    blocks: Vec<Block>,
+}
+
+fn edge_of(f: &IrFunction, b: Block, slot: usize) -> Option<(Block, Vec<Value>)> {
+    match f.inst_data(f.terminator(b)?) {
+        InstData::Jump { target, args } if slot == 0 => Some((*target, args.clone())),
+        InstData::Branch { then_blk, then_args, .. } if slot == 0 => Some((*then_blk, then_args.clone())),
+        InstData::Branch { else_blk, else_args, .. } if slot == 1 => Some((*else_blk, else_args.clone())),
+        _ => None,
+    }
+}
+
+fn set_edge_target(f: &mut IrFunction, b: Block, slot: usize, to: Block) {
+    let t = f.terminator(b).expect("terminated block");
+    match f.inst_data_mut(t) {
+        InstData::Jump { target, .. } if slot == 0 => *target = to,
+        InstData::Branch { then_blk, .. } if slot == 0 => *then_blk = to,
+        InstData::Branch { else_blk, .. } if slot == 1 => *else_blk = to,
+        _ => unreachable!("no such edge"),
+    }
+}
+
+fn is_pure_foldable(d: &InstData) -> bool {
+    matches!(d, InstData::Binary { .. } | InstData::Unary { .. } | InstData::Icmp { .. } | InstData::Cast { .. })
+}
+
+/// Evaluates the path entered through `src`/`slot`. When the path decides its final
+/// branch, returns that branch's successor slot and how many instructions of the
+/// path the copy saves per execution (folded computations and decided branches).
+fn eval_thread_path(f: &IrFunction, src: Block, slot: usize, blocks: &[Block]) -> Option<(usize, usize)> {
+    let mut env: HashMap<Value, i64> = HashMap::new();
+    let mut saved = 0usize;
+    let (first, mut args) = edge_of(f, src, slot)?;
+    if first != blocks[0] {
+        return None;
+    }
+    for (idx, &b) in blocks.iter().enumerate() {
+        let known = |env: &HashMap<Value, i64>, v: Value| env.get(&v).copied().or_else(|| cst(f, v));
+        let params = f.block_params(b).to_vec();
+        if params.len() != args.len() {
+            return None;
+        }
+        let incoming: Vec<Option<i64>> = args.iter().map(|&a| known(&env, a)).collect();
+        for (p, c) in params.iter().zip(incoming) {
+            match c {
+                Some(c) => {
+                    env.insert(*p, c);
+                }
+                None => {
+                    env.remove(p);
+                }
+            }
+        }
+        let insts = f.block_insts(b);
+        for &i in &insts[..insts.len().saturating_sub(1)] {
+            let d = f.inst_data(i);
+            if !is_pure_foldable(d) {
+                continue;
+            }
+            let r = f.inst_result(i)?;
+            let ty = f.value_type(r);
+            if let Some(c) = super::opt::fold_inst(d, ty, f, &|v| known(&env, v)) {
+                env.insert(r, c);
+                saved += 1;
+            }
+        }
+        let t = *insts.last()?;
+        let last = idx + 1 == blocks.len();
+        match f.inst_data(t) {
+            InstData::Branch { cond, then_blk, then_args, else_blk, else_args } => {
+                let c = known(&env, *cond);
+                if last {
+                    return c.map(|c| (if c != 0 { 0 } else { 1 }, saved + 1));
+                }
+                if c.is_some() {
+                    saved += 1;
+                }
+                let next = blocks[idx + 1];
+                args = match c {
+                    Some(c) if c != 0 && *then_blk == next => then_args.clone(),
+                    Some(c) if c == 0 && *else_blk == next => else_args.clone(),
+                    Some(_) => return None,
+                    None if *then_blk == next && *else_blk != next => then_args.clone(),
+                    None if *else_blk == next && *then_blk != next => else_args.clone(),
+                    None => return None,
+                };
+            }
+            InstData::Jump { target, args: a } if !last && *target == blocks[idx + 1] => args = a.clone(),
+            _ => return None,
+        }
+    }
+    None
+}
+
+/// How much duplication a threading may cost.
+#[derive(Clone, Copy)]
+struct ThreadBudget {
+    /// Instructions a path may always duplicate.
+    base: usize,
+    /// Extra instructions allowed per instruction the copy saves on each execution.
+    per_saved: usize,
+    /// Whether a path may cross a loop header (late round only).
+    cross_header: bool,
+}
+
+impl ThreadBudget {
+    fn allows(&self, dup: usize, saved: usize) -> bool {
+        dup <= self.base + self.per_saved * saved
+    }
+    /// Upper bound used to stop extending a path.
+    fn max(&self) -> usize {
+        self.base + self.per_saved * 16
+    }
+}
+
+/// Whether the final branch of `path` depends on anything from outside the path
+/// (an argument of the edge into it, or a value defined before it), i.e. whether
+/// extending the path backwards could still decide it.
+fn path_depends_on_entry(f: &IrFunction, path: &[Block], inst_block: &[u32]) -> bool {
+    let last = *path.last().unwrap();
+    let Some(t) = f.terminator(last) else { return false };
+    let InstData::Branch { cond, .. } = f.inst_data(t) else { return false };
+    let block_of = |v: Value| match f.value_def(v) {
+        ValueDef::Param(b, _) => Some(b),
+        ValueDef::Result(i) => inst_block.get(i.index()).filter(|&&x| x != u32::MAX).map(|&x| Block(x)),
+    };
+    // Values the branch needs, chased back through pure computations and the edges
+    // between path blocks (a short list: a vector beats a hash set here).
+    let mut need: Vec<Value> = vec![*cond];
+    let mut k = 0;
+    while k < need.len() {
+        let v = need[k];
+        k += 1;
+        let Some(db) = block_of(v) else { continue };
+        let Some(pos) = path.iter().position(|&b| b == db) else {
+            // Defined before the path: worth chasing if an edge could make it constant.
+            let foldable = match f.value_def(v) {
+                ValueDef::Param(..) => true,
+                ValueDef::Result(i) => is_pure_foldable(f.inst_data(i)),
+            };
+            if foldable && cst(f, v).is_none() {
+                return true;
+            }
+            continue;
+        };
+        match f.value_def(v) {
+            ValueDef::Param(b, n) => {
+                if pos == 0 {
+                    return true;
+                }
+                if let Some(args) = args_to(f, path[pos - 1], b) {
+                    let a = args[n as usize];
+                    if !need.contains(&a) {
+                        need.push(a);
+                    }
+                }
+            }
+            ValueDef::Result(i) => {
+                if is_pure_foldable(f.inst_data(i)) {
+                    f.inst_data(i).clone().for_each_arg_mut(|a| {
+                        if !need.contains(a) {
+                            need.push(*a);
+                        }
+                    });
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Finds, for every branch, the shortest profitable path that decides it.
+///
+/// There is no fixed path length: a path grows backwards (breadth first) while its
+/// duplicated size can still pay off, and is taken when the duplicated instructions
+/// are within the budget for what the copy saves on each execution. A path crosses
+/// at most one loop header, and only when `cross_header` is set, entering it along a
+/// back edge: deciding a header's test from outside the loop is rotation, which the
+/// loop passes own, and crossing a second header would thread one iteration into the
+/// next, i.e. unroll the loop. At most 128 partial paths are explored per branch, which
+/// bounds compile time only.
+fn find_thread_paths(f: &IrFunction, cfg: &Cfg, budget: ThreadBudget, room: usize, banned: &HashSet<(Block, usize, Vec<Block>)>, only: Option<&HashSet<Block>>) -> Vec<ThreadPath> {
+    let mut found: Vec<ThreadPath> = Vec::new();
+    let preds = &cfg.preds;
+    let cost_of = |b: Block| f.block_insts(b).len();
+    let loops = find_loops(f, cfg);
+    let is_header = |b: Block| loops.iter().any(|l| l.header == b);
+    let entry_ok = |from: Block, to: Block| loops.iter().all(|l| l.header != to || l.blocks.contains(&from));
+    let limit = budget.max().min(room);
+    let mut inst_block = vec![u32::MAX; f.num_insts()];
+    for b in f.blocks() {
+        for &i in f.block_insts(b) {
+            inst_block[i.index()] = b.0;
+        }
+    }
+    for &b0 in &cfg.rpo {
+        let Some(t) = f.terminator(b0) else { continue };
+        let InstData::Branch { then_blk, else_blk, .. } = f.inst_data(t) else { continue };
+        if then_blk == else_blk || b0 == f.entry || cost_of(b0) > limit || only.map_or(false, |o| !o.contains(&b0)) {
+            continue;
+        }
+        let mut explored = 0usize;
+        let b0_cost = cost_of(b0) + if is_header(b0) { f.block_params(b0).len() } else { 0 };
+        let mut frontier: Vec<(Vec<Block>, usize, usize)> = vec![(vec![b0], b0_cost, is_header(b0) as usize)];
+        'search: while !frontier.is_empty() && explored < 128 {
+            let mut next = Vec::new();
+            for (path, cost, headers) in frontier {
+                explored += 1;
+                let head = path[0];
+                if headers > 0 && !budget.cross_header {
+                    continue;
+                }
+                let extend = path_depends_on_entry(f, &path, &inst_block);
+                for &p in &preds[head.index()] {
+                    if !entry_ok(p, head) {
+                        continue;
+                    }
+                    for slot in 0..2 {
+                        if edge_of(f, p, slot).map_or(true, |(t, _)| t != head) {
+                            continue;
+                        }
+                        if cost > room || (!banned.is_empty() && banned.contains(&(p, slot, path.clone()))) {
+                            continue;
+                        }
+                        if let Some((_, saved)) = eval_thread_path(f, p, slot, &path) {
+                            if budget.allows(cost, saved) {
+                                found.push(ThreadPath { src: p, slot, blocks: path.clone() });
+                                break 'search;
+                            }
+                        }
+                    }
+                    // Copying a loop header adds a back edge that carries all of the
+                    // header's parameters: count them as duplicated work too.
+                    let c = cost + cost_of(p) + if is_header(p) { f.block_params(p).len() } else { 0 };
+                    let h = headers + is_header(p) as usize;
+                    if extend && c <= limit && h <= 1 && p != f.entry && !path.contains(&p) {
+                        let mut np = Vec::with_capacity(path.len() + 1);
+                        np.push(p);
+                        np.extend_from_slice(&path);
+                        next.push((np, c, h));
+                    }
+                }
+            }
+            frontier = next;
+        }
+    }
+    found
+}
+
+/// Duplicates `path.blocks` for the entry edge and repairs SSA for every value the
+/// path defines.
+fn apply_thread_path(f: &mut IrFunction, path: &ThreadPath) {
+    let blocks = &path.blocks;
+    let mut map: HashMap<Value, Value> = HashMap::new();
+    let clones: Vec<Block> = blocks.iter().map(|_| f.new_block()).collect();
+    let mut defined: Vec<(Value, Block)> = Vec::new();
+    // Block k's copy sees the copies of blocks 0..=k; a use of a value from a later
+    // path block (possible around a loop) keeps the original and is repaired below.
+    for (k, &b) in blocks.iter().enumerate() {
+        for p in f.block_params(b).to_vec() {
+            let np = f.append_block_param(clones[k], f.value_type(p));
+            map.insert(p, np);
+            defined.push((p, b));
+        }
+        let insts = f.block_insts(b).to_vec();
+        for &i in &insts {
+            if let Some(r) = f.inst_result(i) {
+                defined.push((r, b));
+            }
+        }
+        clone_insts(f, &insts, &mut map, clones[k]);
+    }
+    // Chain the copies along the path, then enter the first one from `src`.
+    for k in 0..blocks.len() - 1 {
+        for slot in 0..2 {
+            if edge_of(f, clones[k], slot).map_or(false, |(t, _)| t == blocks[k + 1]) {
+                set_edge_target(f, clones[k], slot, clones[k + 1]);
+            }
+        }
+    }
+    set_edge_target(f, path.src, path.slot, clones[0]);
+
+    // SSA repair: each value defined on the path now has two definitions.
+    let clone_of: HashMap<Block, Block> = blocks.iter().copied().zip(clones.iter().copied()).collect();
+    let mut users: HashMap<Value, Vec<Block>> = HashMap::new();
+    let def_block: HashMap<Value, Block> = defined.iter().copied().collect();
+    for b in f.blocks() {
+        for &i in f.block_insts(b) {
+            let mut d = f.inst_data(i).clone();
+            d.for_each_arg_mut(|v| {
+                if let Some(&db) = def_block.get(v) {
+                    if db != b {
+                        users.entry(*v).or_default().push(b);
+                    }
+                }
+            });
+        }
+    }
+    let vars: Vec<Value> = defined.iter().map(|x| x.0).filter(|v| users.contains_key(v)).collect();
+    if vars.is_empty() {
+        return;
+    }
+    let cfg = Cfg::new(f);
+    let tys: Vec<IrType> = vars.iter().map(|&v| f.value_type(v)).collect();
+    let mut ssa = SsaBuilder::new(f, &cfg, tys);
+    for (k, &v) in vars.iter().enumerate() {
+        let db = def_block[&v];
+        ssa.def(k, db, v);
+        ssa.def(k, clone_of[&db], map[&v]);
+    }
+    let mut repl: HashMap<(Block, Value), Value> = HashMap::new();
+    for (k, &v) in vars.iter().enumerate() {
+        let mut us = users[&v].clone();
+        us.sort_by_key(|b| b.index());
+        us.dedup();
+        for u in us {
+            let r = ssa.read_start(f, k, u);
+            repl.insert((u, v), r);
+        }
+    }
+    let all: Vec<Block> = f.blocks().collect();
+    for b in all {
+        for i in f.block_insts(b).to_vec() {
+            f.inst_data_mut(i).for_each_arg_mut(|v| {
+                if let Some(&r) = repl.get(&(b, *v)) {
+                    *v = r;
+                }
+            });
+        }
+    }
+}
+
+/// True when every retreating edge (in reverse postorder) targets a dominator.
+fn is_reducible(f: &IrFunction) -> bool {
+    let cfg = Cfg::new(f);
+    cfg.rpo.iter().all(|&b| {
+        f.successors(b).into_iter().all(|s| cfg.rpo_idx[s.index()] > cfg.rpo_idx[b.index()] || cfg.dominates(s, b))
+    })
+}
+
+thread_local! {
+    /// Set while the late (post loop optimizer) threading round runs.
+    static THREAD_LATE: std::cell::Cell<bool> = std::cell::Cell::new(false);
+    /// Size of each function at the start of its current optimization phase.
+    static THREAD_BASE: std::cell::RefCell<HashMap<String, usize>> = std::cell::RefCell::new(HashMap::new());
+}
+
+fn fn_size(f: &IrFunction) -> usize {
+    f.blocks().map(|b| f.block_insts(b).len()).sum()
+}
+
+fn set_thread_base(f: &IrFunction) {
+    THREAD_BASE.with(|m| m.borrow_mut().insert(f.name.clone(), fn_size(f)));
+}
+
+pub fn thread_paths(f: &mut IrFunction, level: u8) -> bool {
+    let late = THREAD_LATE.with(|c| c.get());
+    // Budgets in the spirit of LLVM's jump-threading threshold (6 instructions) and
+    // GCC's duplication limit (15 statements per thread), plus an allowance per
+    // instruction the copy saves on every execution, and a cap on the function's
+    // growth. The values were calibrated on the telemetry program and the benchmark
+    // suite: larger budgets thread more paths but measured slower, because every
+    // extra copy of a loop latch carries the loop's values through another parallel
+    // copy and keeps the pointer-rebasing pass from merging the increments.
+    let (base, per_saved, growth) = match level {
+        0 => return false,
+        1 => (6, 2, 4),
+        _ => (15, 4, 2),
+    };
+    let budget = ThreadBudget { base, per_saved, cross_header: late };
+    // Threading may grow the function to at most (1 + 1/growth) times its size at
+    // the start of the current phase (scalar cleanup, then again after inlining),
+    // net of what the following cleanups fold away.
+    let size = fn_size(f);
+    let base = THREAD_BASE.with(|m| m.borrow().get(&f.name).copied()).unwrap_or(size);
+    let allowance = (base + base / growth + 16).saturating_sub(size);
+    let mut used = 0usize;
+    let mut changed = false;
+    let mut banned: HashSet<(Block, usize, Vec<Block>)> = HashSet::new();
+    // Rounds: collect every branch's best path, apply those still valid, repeat
+    // (a threading can expose new ones through its copies).
+    // Later rounds only revisit branches near what the previous round changed.
+    let mut only: Option<HashSet<Block>> = None;
+    for _round in 0..16 {
+        let cfg = Cfg::new(f);
+        let paths = find_thread_paths(f, &cfg, budget, allowance.saturating_sub(used), &banned, only.as_ref());
+        if paths.is_empty() {
+            break;
+        }
+        let mut touched: HashSet<Block> = HashSet::new();
+        let mut applied = false;
+        for path in paths {
+            let dup: usize = path.blocks.iter().map(|b| f.block_insts(*b).len()).sum();
+            if used + dup > allowance {
+                continue;
+            }
+            // Earlier threads of this round may have changed the region.
+            if touched.contains(&path.src) || path.blocks.iter().any(|b| touched.contains(b)) {
+                continue;
+            }
+            match eval_thread_path(f, path.src, path.slot, &path.blocks) {
+                Some((_, saved)) if budget.allows(dup, saved) => {}
+                _ => continue,
+            }
+            let backup = f.clone();
+            apply_thread_path(f, &path);
+            if !is_reducible(f) {
+                *f = backup;
+                banned.insert((path.src, path.slot, path.blocks.clone()));
+                continue;
+            }
+            touched.insert(path.src);
+            touched.extend(path.blocks.iter().copied());
+            for b in path.blocks.iter() {
+                touched.extend(f.successors(*b));
+            }
+            used += dup;
+            applied = true;
+            changed = true;
+        }
+        if !applied {
+            break;
+        }
+        // Branches whose backward search can reach a changed block: those within a
+        // few steps downstream of it (new blocks included).
+        let mut near: HashSet<Block> = HashSet::new();
+        let mut work: Vec<(Block, u32)> = touched.iter().map(|&b| (b, 0)).collect();
+        work.extend((cfg.preds.len()..f.num_blocks()).map(|i| (Block(i as u32), 0)));
+        while let Some((b, d)) = work.pop() {
+            if near.insert(b) && d < 8 {
+                for s in f.successors(b) {
+                    work.push((s, d + 1));
+                }
+            }
+        }
+        only = Some(near);
+    }
+    changed
+}
+
+// A jump into a block that only tests one of its parameters, or a compare of one:
+// `&&`, `||` and value-producing conditions lower to a merge block that receives a
+// Bool (or a value compared against a constant) as a parameter and branches on it.
+// The predecessor can branch itself instead (tail duplication of the test), even when
+// what it passes is not a constant.
+
+pub fn thread_jumps(f: &mut IrFunction) -> bool {
+    // Uses of each value outside the instruction that defines a block's test.
+    let mut use_count: HashMap<Value, usize> = HashMap::new();
+    for b in f.blocks() {
+        for &i in f.block_insts(b) {
+            let mut d = f.inst_data(i).clone();
+            d.for_each_arg_mut(|v| *use_count.entry(*v).or_insert(0) += 1);
+        }
+    }
+    let preds = f.predecessors();
+    let mut changed = false;
+    let blocks: Vec<Block> = f.blocks().collect();
+    for m in blocks {
+        if m == f.entry {
+            continue;
+        }
+        let insts = f.block_insts(m).to_vec();
+        let (test, term) = match insts.len() {
+            1 => (None, insts[0]),
+            2 => (Some(insts[0]), insts[1]),
+            _ => continue,
+        };
+        let InstData::Branch { cond, then_blk, then_args, else_blk, else_args } = f.inst_data(term).clone() else { continue };
+        if then_blk == m || else_blk == m {
+            continue;
+        }
+        let params = f.block_params(m).to_vec();
+        // The optional test must be an Icmp whose only use is the branch.
+        if let Some(t) = test {
+            let ok = matches!(f.inst_data(t), InstData::Icmp { .. })
+                && f.inst_result(t) == Some(cond)
+                && use_count.get(&cond).copied().unwrap_or(0) == 1;
+            if !ok {
+                continue;
+            }
+        } else if !params.contains(&cond) {
+            continue;
+        }
+        // Every parameter must be used only inside `m` (the test and the branch).
+        let mut inside: HashMap<Value, usize> = HashMap::new();
+        for &i in &insts {
+            let mut d = f.inst_data(i).clone();
+            d.for_each_arg_mut(|v| *inside.entry(*v).or_insert(0) += 1);
+        }
+        if params.iter().any(|p| use_count.get(p).copied().unwrap_or(0) != inside.get(p).copied().unwrap_or(0)) {
+            continue;
+        }
+        for &p in &preds[m.index()] {
+            if p == m {
+                continue;
+            }
+            let Some(pt) = f.terminator(p) else { continue };
+            let InstData::Jump { target, args } = f.inst_data(pt).clone() else { continue };
+            if target != m || args.len() != params.len() {
+                continue;
+            }
+            // Substituting an argument for a parameter must not change its type: a
+            // u16 passed into an i16 parameter is compared signed inside `m`.
+            if params.iter().zip(&args).any(|(&p, &a)| f.value_type(p) != f.value_type(a)) {
+                continue;
+            }
+            let sub: HashMap<Value, Value> = params.iter().copied().zip(args.iter().copied()).collect();
+            let map = |v: Value| *sub.get(&v).unwrap_or(&v);
+            let new_cond = if let Some(t) = test {
+                let mut d = f.inst_data(t).clone();
+                d.for_each_arg_mut(|v| *v = map(*v));
+                emit_before_term(f, p, d, IrType::Bool)
+            } else {
+                map(cond)
+            };
+            let nb = InstData::Branch {
+                cond: new_cond,
+                then_blk,
+                then_args: then_args.iter().map(|&v| map(v)).collect(),
+                else_blk,
+                else_args: else_args.iter().map(|&v| map(v)).collect(),
+            };
+            *f.inst_data_mut(pt) = nb;
+            changed = true;
+        }
+        if changed {
+            // The use counts and predecessor lists are stale now; the next cleanup
+            // round looks again.
+            return true;
+        }
+    }
+    changed
+}
+
+// ----------------------------------------------------------------------------------
+// Scalar promotion of stack slots (mem2reg / SROA)
+// ----------------------------------------------------------------------------------
+//
+// A stack slot whose address never escapes (every use of its address is the
+// address of a Load or Store, possibly through `+ constant`) is split into its
+// fields (constant offset, scalar type) and each field becomes an SSA value.
+// This is what turns `&$state` passed to a function that was later inlined back
+// into registers.
+//
+// A field read before any write on some path needs the slot's initial contents.
+// That is only known in `@main` (when it runs once): the startup code clears
+// every static slot, so the initial value is 0. Elsewhere such a slot is left in
+// memory.
+
+/// (slot, byte offset) of an address value derived from `StackAddr`.
+fn slot_addresses(f: &IrFunction) -> HashMap<Value, (StackSlot, i64)> {
+    let mut addr: HashMap<Value, (StackSlot, i64)> = HashMap::new();
+    let cfg = Cfg::new(f);
+    // RPO visits definitions before uses (except through block params, which never
+    // carry a promotable address: such a use makes the slot escape below).
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for &b in &cfg.rpo {
+            for &i in f.block_insts(b) {
+                let Some(r) = f.inst_result(i) else { continue };
+                if addr.contains_key(&r) {
+                    continue;
+                }
+                let hit = match f.inst_data(i) {
+                    InstData::StackAddr(s) => Some((*s, 0)),
+                    InstData::Binary { op: BinOp::Add, lhs, rhs } => match (addr.get(lhs), cst(f, *rhs), addr.get(rhs), cst(f, *lhs)) {
+                        (Some(&(s, o)), Some(c), _, _) => Some((s, o + c)),
+                        (_, _, Some(&(s, o)), Some(c)) => Some((s, o + c)),
+                        _ => None,
+                    },
+                    _ => None,
+                };
+                if let Some(h) = hit {
+                    addr.insert(r, h);
+                    changed = true;
+                }
+            }
+        }
+    }
+    addr
+}
+
+pub fn promote_slots(f: &mut IrFunction, zero_init: bool) -> bool {
+    use super::function::StackSlot as SS;
+    let addr = slot_addresses(f);
+    if addr.is_empty() {
+        return false;
+    }
+    let preds = f.predecessors();
+    if !preds[f.entry.index()].is_empty() {
+        return false;
+    }
+    // Classify every use of an address value.
+    let mut escaped: HashSet<SS> = HashSet::new();
+    // field -> type (None once inconsistent)
+    let mut fields: HashMap<(SS, i64), IrType> = HashMap::new();
+    let mut bad_type: HashSet<SS> = HashSet::new();
+    let cfg = Cfg::new(f);
+    for b in f.blocks() {
+        for &i in f.block_insts(b) {
+            let d = f.inst_data(i).clone();
+            let note_field = |s: SS, o: i64, ty: IrType, fields: &mut HashMap<(SS, i64), IrType>, bad: &mut HashSet<SS>| {
+                match fields.get(&(s, o)) {
+                    None => {
+                        fields.insert((s, o), ty);
+                    }
+                    Some(&t) if t == ty => {}
+                    Some(&t) if t.width() == ty.width() && is_plain_int(t) && is_plain_int(ty) => {}
+                    Some(_) => {
+                        bad.insert(s);
+                    }
+                }
+            };
+            match &d {
+                InstData::Load { space: Space::Ram, addr: a } if addr.contains_key(a) => {
+                    let (s, o) = addr[a];
+                    let ty = result_ty(f, i);
+                    note_field(s, o, ty, &mut fields, &mut bad_type);
+                }
+                InstData::Store { space: Space::Ram, addr: a, val } if addr.contains_key(a) => {
+                    let (s, o) = addr[a];
+                    if addr.contains_key(val) {
+                        escaped.insert(addr[val].0);
+                    }
+                    let ty = f.value_type(*val);
+                    note_field(s, o, ty, &mut fields, &mut bad_type);
+                }
+                InstData::Binary { op: BinOp::Add, lhs, rhs }
+                    if f.inst_result(i).map_or(false, |r| addr.contains_key(&r))
+                        && (cst(f, *lhs).is_some() || cst(f, *rhs).is_some()) => {}
+                _ => {
+                    let mut d2 = d.clone();
+                    d2.for_each_arg_mut(|v| {
+                        if let Some(&(s, _)) = addr.get(v) {
+                            escaped.insert(s);
+                        }
+                    });
+                }
+            }
+        }
+    }
+    // Fields must not overlap and must lie inside the slot.
+    let mut by_slot: HashMap<SS, Vec<(i64, IrType)>> = HashMap::new();
+    for (&(s, o), &t) in &fields {
+        by_slot.entry(s).or_default().push((o, t));
+    }
+    let mut chosen: Vec<(SS, i64, IrType)> = Vec::new();
+    for (s, mut fs) in by_slot {
+        if escaped.contains(&s) || bad_type.contains(&s) || f.stack_slot(s).space != Space::Ram {
+            continue;
+        }
+        fs.sort_by_key(|x| x.0);
+        let size = f.stack_slot(s).size as i64;
+        let ok = fs.iter().enumerate().all(|(k, &(o, t))| {
+            let end = o + t.bytes().max(1) as i64;
+            o >= 0 && end <= size && fs.get(k + 1).map_or(true, |n| n.0 >= end) && t != IrType::Void
+        });
+        if ok {
+            chosen.extend(fs.into_iter().map(|(o, t)| (s, o, t)));
+        }
+    }
+    if chosen.is_empty() {
+        return false;
+    }
+    chosen.sort_by_key(|x| (x.0 .0, x.1));
+    let fid: HashMap<(SS, i64), usize> = chosen.iter().enumerate().map(|(k, &(s, o, _))| ((s, o), k)).collect();
+    let nf = chosen.len();
+
+    // Must-be-written analysis: is every read preceded by a write on every path?
+    if !zero_init {
+        let mut out: HashMap<Block, Vec<bool>> = HashMap::new();
+        let mut uninit_read: HashSet<usize> = HashSet::new();
+        let mut changed = true;
+        while changed {
+            changed = false;
+            uninit_read.clear();
+            for &b in &cfg.rpo {
+                let mut cur = if b == f.entry {
+                    vec![false; nf]
+                } else {
+                    let mut c = vec![true; nf];
+                    for p in &cfg.preds[b.index()] {
+                        if let Some(o) = out.get(p) {
+                            for k in 0..nf {
+                                c[k] &= o[k];
+                            }
+                        }
+                    }
+                    c
+                };
+                for &i in f.block_insts(b) {
+                    match f.inst_data(i) {
+                        InstData::Load { addr: a, .. } => {
+                            if let Some(&k) = addr.get(a).and_then(|x| fid.get(x)) {
+                                if !cur[k] {
+                                    uninit_read.insert(k);
+                                }
+                            }
+                        }
+                        InstData::Store { addr: a, .. } => {
+                            if let Some(&k) = addr.get(a).and_then(|x| fid.get(x)) {
+                                cur[k] = true;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                if out.get(&b) != Some(&cur) {
+                    out.insert(b, cur);
+                    changed = true;
+                }
+            }
+        }
+        // A field that may be read before this call writes it observes what the
+        // previous call left in the static frame: it is promoted too, starting
+        // from a load of the slot at entry and written back before each return.
+        return promote_fields(f, &addr, chosen, &cfg, &uninit_read);
+    }
+    promote_fields(f, &addr, chosen, &cfg, &HashSet::new())
+}
+
+fn retype_value(f: &mut IrFunction, out: &mut Vec<Inst>, v: Value, ty: IrType) -> Value {
+    let vt = f.value_type(v);
+    if vt == ty {
+        return v;
+    }
+    let mut put = |f: &mut IrFunction, d: InstData, t: IrType| {
+        let (i, r) = f.create_inst(d, t);
+        out.push(i);
+        r.unwrap()
+    };
+    if ty.width() == Width::W8 {
+        let w = put(f, InstData::Cast { op: CastOp::Zext, arg: v }, IrType::U16);
+        put(f, InstData::Cast { op: CastOp::Trunc, arg: w }, ty)
+    } else {
+        let z = put(f, InstData::Iconst(0), ty);
+        put(f, InstData::Binary { op: BinOp::Xor, lhs: v, rhs: z }, ty)
+    }
+}
+
+/// Rewrites the chosen fields into SSA values. Loads become the value reaching them and
+/// stores disappear; block parameters are created on demand by [`SsaBuilder`], so only
+/// joins where a field is live and carries different values get one.
+fn promote_fields(f: &mut IrFunction, addr: &HashMap<Value, (StackSlot, i64)>, chosen: Vec<(StackSlot, i64, IrType)>, cfg: &Cfg, persist: &HashSet<usize>) -> bool {
+    let fid: HashMap<(StackSlot, i64), usize> = chosen.iter().enumerate().map(|(k, &(s, o, _))| ((s, o), k)).collect();
+    let tys: Vec<IrType> = chosen.iter().map(|x| x.2).collect();
+    let field_of = |a: Value| addr.get(&a).and_then(|x| fid.get(x)).copied();
+    let mut ssa = SsaBuilder::new(f, cfg, tys.clone());
+    // Create the initial values first: the entry block's list is rebuilt below.
+    // Persistent fields start from their slot's contents (loaded through a fresh
+    // address, which the rewrite below does not treat as a field access).
+    let mut init_code: Vec<Inst> = Vec::new();
+    for k in 0..tys.len() {
+        if persist.contains(&k) {
+            let a = field_addr(f, &mut init_code, &chosen, k);
+            let v = mk(f, &mut init_code, InstData::Load { space: Space::Ram, addr: a }, tys[k]);
+            ssa.set_init(k, v);
+        } else {
+            ssa.zero(f, k);
+        }
+    }
+    if !init_code.is_empty() {
+        let entry = f.entry;
+        let list = f.block_insts_mut(entry);
+        let rest = std::mem::take(list);
+        *list = init_code;
+        list.extend(rest);
+    }
+    // Pass 1: convert each stored value to its field's type and record the value every
+    // block leaves in each field (its last store).
+    for &b in &cfg.rpo {
+        let insts = f.block_insts(b).to_vec();
+        let mut new_list: Vec<Inst> = Vec::with_capacity(insts.len());
+        for i in insts {
+            if let InstData::Store { addr: a, val, .. } = f.inst_data(i).clone() {
+                if let Some(k) = field_of(a) {
+                    let v = retype_value(f, &mut new_list, val, tys[k]);
+                    if let InstData::Store { val, .. } = f.inst_data_mut(i) {
+                        *val = v;
+                    }
+                    ssa.def(k, b, v);
+                }
+            }
+            new_list.push(i);
+        }
+        *f.block_insts_mut(b) = new_list;
+    }
+    // Pass 2: each load takes the last store before it in its block, or the value live
+    // into the block; the stores are then dropped, except in blocks that jump into a
+    // halt loop (see `write_back_before_halt`).
+    let halts = halt_blocks(f);
+    let halt_jumpers: HashSet<Block> = cfg
+        .rpo
+        .iter()
+        .copied()
+        .filter(|&b| matches!(f.terminator(b).map(|t| f.inst_data(t)), Some(InstData::Jump { target, .. }) if halts.contains(target) && *target != b))
+        .collect();
+    let mut kept: HashMap<Block, HashSet<usize>> = HashMap::new();
+    let mut alias: HashMap<Value, Value> = HashMap::new();
+    for &b in &cfg.rpo {
+        let mut local: HashMap<usize, Value> = HashMap::new();
+        let insts = f.block_insts(b).to_vec();
+        let mut new_list: Vec<Inst> = Vec::with_capacity(insts.len());
+        for i in insts {
+            match f.inst_data(i).clone() {
+                InstData::Load { addr: a, .. } if field_of(a).is_some() => {
+                    let k = field_of(a).unwrap();
+                    let cur = match local.get(&k) {
+                        Some(&v) => v,
+                        None => ssa.read_start(f, k, b),
+                    };
+                    let r = f.inst_result(i).unwrap();
+                    let ty = f.value_type(r);
+                    let v = retype_value(f, &mut new_list, cur, ty);
+                    alias.insert(r, v);
+                }
+                InstData::Return { .. } if !persist.is_empty() => {
+                    let mut ks: Vec<usize> = persist.iter().copied().collect();
+                    ks.sort();
+                    for k in ks {
+                        let v = match local.get(&k) {
+                            Some(&v) => v,
+                            None => ssa.read_start(f, k, b),
+                        };
+                        let a = field_addr(f, &mut new_list, &chosen, k);
+                        let (st, _) = f.create_inst(InstData::Store { space: Space::Ram, addr: a, val: v }, IrType::Void);
+                        new_list.push(st);
+                    }
+                    new_list.push(i);
+                }
+                InstData::Store { addr: a, val, .. } if field_of(a).is_some() => {
+                    local.insert(field_of(a).unwrap(), val);
+                    if halt_jumpers.contains(&b) {
+                        kept.entry(b).or_default().insert(field_of(a).unwrap());
+                        new_list.push(i);
+                    }
+                }
+                _ => new_list.push(i),
+            }
+        }
+        *f.block_insts_mut(b) = new_list;
+    }
+    for &b in &halt_jumpers {
+        kept.entry(b).or_default();
+    }
+    write_back_before_halt(f, &chosen, &mut ssa, &kept);
+    replace_uses(f, &alias);
+    true
+}
+
+/// Emits the address of promoted field `k` (a fresh value, not a field access).
+fn field_addr(f: &mut IrFunction, out: &mut Vec<Inst>, chosen: &[(StackSlot, i64, IrType)], k: usize) -> Value {
+    let (ss, off, _) = chosen[k];
+    let ptr = IrType::Ptr { space: Space::Ram };
+    let base = mk(f, out, InstData::StackAddr(ss), ptr);
+    if off == 0 {
+        base
+    } else {
+        let o = mk(f, out, InstData::Iconst(off), IrType::U16);
+        mk(f, out, InstData::Binary { op: BinOp::Add, lhs: base, rhs: o }, ptr)
+    }
+}
+
+/// Blocks that halt the program: they only jump to themselves (`loop * { }`).
+fn halt_blocks(f: &IrFunction) -> HashSet<Block> {
+    f.blocks()
+        .filter(|&b| {
+            let insts = f.block_insts(b);
+            insts.len() == 1 && f.block_params(b).is_empty() && matches!(f.inst_data(insts[0]), InstData::Jump { target, .. } if *target == b)
+        })
+        .collect()
+}
+
+/// A function's locals at a halt are the program's final state: `loop * { }` halts
+/// the program, and the simulator (`--peek`, the r16 result mirror of the last store)
+/// and the test harness read RAM there. Promotion therefore leaves RAM exactly as the
+/// unpromoted program would at a halt: a block that jumps into the halt loop keeps
+/// its own stores to promoted fields (so its last store is still the last one) and
+/// first writes back every other promoted field; a conditional edge into the halt
+/// loop gets a write-back block of its own.
+fn write_back_before_halt(f: &mut IrFunction, chosen: &[(StackSlot, i64, IrType)], ssa: &mut SsaBuilder, kept: &HashMap<Block, HashSet<usize>>) {
+    let halts = halt_blocks(f);
+    if halts.is_empty() {
+        return;
+    }
+    let store = |f: &mut IrFunction, out: &mut Vec<Inst>, a: Value, v: Value| {
+        let (i, _) = f.create_inst(InstData::Store { space: Space::Ram, addr: a, val: v }, IrType::Void);
+        out.push(i);
+    };
+    // Blocks that jump into a halt loop: write back the fields they do not store.
+    let mut jumpers: Vec<(&Block, &HashSet<usize>)> = kept.iter().collect();
+    jumpers.sort_by_key(|x| x.0.index());
+    for (&b, stored) in jumpers {
+        let mut pre: Vec<Inst> = Vec::new();
+        for k in 0..chosen.len() {
+            if !stored.contains(&k) {
+                let v = ssa.read_start(f, k, b);
+                let a = field_addr(f, &mut pre, chosen, k);
+                store(f, &mut pre, a, v);
+            }
+        }
+        // Before the block's own code, but after anything in it that the write-back
+        // reads (the entry block starts with the fields' initial constants).
+        let mut used: HashSet<Value> = HashSet::new();
+        for &i in &pre {
+            f.inst_data(i).clone().for_each_arg_mut(|v| {
+                used.insert(*v);
+            });
+        }
+        let list = f.block_insts(b).to_vec();
+        let at = list.iter().rposition(|&i| f.inst_result(i).map_or(false, |r| used.contains(&r))).map_or(0, |p| p + 1);
+        let list = f.block_insts_mut(b);
+        let rest = list.split_off(at);
+        list.extend(pre);
+        list.extend(rest);
+    }
+    // Conditional edges into a halt loop.
+    let preds = f.predecessors();
+    for &h in &halts {
+        for &p in &preds[h.index()] {
+            if p == h || kept.contains_key(&p) || matches!(f.terminator(p).map(|t| f.inst_data(t)), Some(InstData::Jump { .. })) {
+                continue;
+            }
+            let vals: Vec<Value> = (0..chosen.len()).map(|k| ssa.read_end(f, k, p)).collect();
+            for slot in 0..2 {
+                if edge_of(f, p, slot).map_or(true, |(t, _)| t != h) {
+                    continue;
+                }
+                let e = f.new_block();
+                let mut code: Vec<Inst> = Vec::new();
+                for k in 0..chosen.len() {
+                    let a = field_addr(f, &mut code, chosen, k);
+                    store(f, &mut code, a, vals[k]);
+                }
+                let (j, _) = f.create_inst(InstData::Jump { target: h, args: Vec::new() }, IrType::Void);
+                code.push(j);
+                *f.block_insts_mut(e) = code;
+                set_edge_target(f, p, slot, e);
+            }
+        }
+    }
+}
+
+// ----------------------------------------------------------------------------------
+// On-demand SSA construction
+// ----------------------------------------------------------------------------------
+
+/// SSA construction and repair for a set of "variables" whose definitions are known per
+/// block, after Braun, Buchwald, Hack, Leißa, Mallon and Zwinkau, *Simple and Efficient
+/// Construction of Static Single Assignment Form* (CC 2013).
+///
+/// A read at the start of a block with one predecessor forwards to the value at the end
+/// of that predecessor; at a join it creates a block parameter, memoizes it (which
+/// breaks cycles through loops) and fills one argument per incoming edge. Parameters
+/// are only created where a read actually reaches, so the result is pruned; parameters
+/// whose arguments all agree are trivial and are folded by the next `cleanup`, which
+/// makes the result minimal as well.
+///
+/// Used by scalar promotion (variables = promoted fields) and by jump threading
+/// (variables = values whose defining block was duplicated).
+pub struct SsaBuilder {
+    entry: Block,
+    /// Distinct predecessors of every block, unreachable ones included (they still need
+    /// an argument for every new parameter).
+    preds: Vec<Vec<Block>>,
+    reachable: Vec<bool>,
+    tys: Vec<IrType>,
+    /// Value a block leaves in a variable (its last local definition).
+    end: Vec<HashMap<Block, Value>>,
+    /// Memoized value live into a block.
+    start: Vec<HashMap<Block, Value>>,
+    /// Value a variable has on entry to the function (lazily a zero constant).
+    init: Vec<Option<Value>>,
+}
+
+impl SsaBuilder {
+    pub fn new(f: &IrFunction, cfg: &Cfg, tys: Vec<IrType>) -> SsaBuilder {
+        let n = f.num_blocks();
+        let mut preds = f.predecessors();
+        for p in preds.iter_mut() {
+            p.sort_by_key(|b| b.index());
+            p.dedup();
+        }
+        let reachable = (0..n).map(|i| cfg.reachable(Block(i as u32))).collect();
+        let nv = tys.len();
+        SsaBuilder {
+            entry: f.entry,
+            preds,
+            reachable,
+            tys,
+            end: vec![HashMap::new(); nv],
+            start: vec![HashMap::new(); nv],
+            init: vec![None; nv],
+        }
+    }
+
+    /// Records that block `b` leaves `v` in variable `k` (a later call for the same
+    /// block overrides an earlier one).
+    pub fn def(&mut self, k: usize, b: Block, v: Value) {
+        self.end[k].insert(b, v);
+    }
+
+    /// Sets the value variable `k` has on function entry (default: zero).
+    pub fn set_init(&mut self, k: usize, v: Value) {
+        self.init[k] = Some(v);
+    }
+
+    fn zero(&mut self, f: &mut IrFunction, k: usize) -> Value {
+        if let Some(v) = self.init[k] {
+            return v;
+        }
+        let v = emit_at_start(f, self.entry, InstData::Iconst(0), self.tys[k]);
+        self.init[k] = Some(v);
+        v
+    }
+
+    /// The value of variable `k` at the end of block `b`.
+    pub fn read_end(&mut self, f: &mut IrFunction, k: usize, b: Block) -> Value {
+        if let Some(&v) = self.end[k].get(&b) {
+            return v;
+        }
+        self.read_start(f, k, b)
+    }
+
+    /// The value of variable `k` on entry to block `b`.
+    pub fn read_start(&mut self, f: &mut IrFunction, k: usize, b: Block) -> Value {
+        if let Some(&v) = self.start[k].get(&b) {
+            return v;
+        }
+        if b == self.entry || !self.reachable[b.index()] {
+            // Unreachable code may read anything; the entry reads the initial value.
+            return self.zero(f, k);
+        }
+        let live: Vec<Block> = self.preds[b.index()].iter().copied().filter(|p| self.reachable[p.index()]).collect();
+        if live.len() == 1 && self.preds[b.index()].len() == 1 {
+            let v = self.read_end(f, k, live[0]);
+            self.start[k].insert(b, v);
+            return v;
+        }
+        let p = f.append_block_param(b, self.tys[k]);
+        self.start[k].insert(b, p);
+        for pred in self.preds[b.index()].clone() {
+            let a = if self.reachable[pred.index()] { self.read_end(f, k, pred) } else { self.zero(f, k) };
+            with_args_to(f, pred, b, |args| args.push(a));
+        }
+        p
+    }
 }
 
 // ----------------------------------------------------------------------------------
@@ -2146,13 +3260,23 @@ fn inline_call(f: &mut IrFunction, b: Block, call_inst: Inst, g: &IrFunction) {
 /// loop optimizer on what remains. Functions that end up with no callers are dropped.
 pub fn run_program(funcs: Vec<IrFunction>) -> HashMap<String, IrFunction> {
     let level = opt_level();
+    let reentered = funcs.iter().any(|f| {
+        f.blocks().any(|b| {
+            f.block_insts(b).iter().any(|&i| match f.inst_data(i) {
+                InstData::Call { callee, .. } => callee == "@main",
+                InstData::SymbolAddr(s) => s == "@main",
+                _ => false,
+            })
+        })
+    });
+    MAIN_REENTERED.store(reentered, std::sync::atomic::Ordering::Relaxed);
     let mut map: HashMap<String, IrFunction> = HashMap::new();
     let mut names: Vec<String> = Vec::new();
     for f in funcs {
         names.push(f.name.clone());
         map.insert(f.name.clone(), prepare(f, level));
     }
-    if level >= 2 && !skip("inline") {
+    if level >= 1 && !skip("inline") {
         inline_program(&mut map, &names);
     }
     let mut out = HashMap::new();
@@ -2261,6 +3385,7 @@ fn inline_program(map: &mut HashMap<String, IrFunction>, names: &[String]) {
             }
         }
         check(&f, "inline");
+        set_thread_base(&f);
         let f = cleanup(f);
         map.insert(n.clone(), f);
     }

@@ -574,6 +574,11 @@ pub struct MFunc {
     /// Units that hold a rematerializable constant: `(lo, hi)` bytes. Spilling
     /// such a unit reloads the immediate instead of using memory.
     pub remat: std::collections::HashMap<Unit, RematSrc>,
+    /// Data addresses `[start, end)` of the static slots the register allocator
+    /// created (spill and split slots), private to this function.
+    pub spill_static: (u16, u16),
+    /// Frame offsets `[start, end)` of the allocator's slots in a reentrant frame.
+    pub spill_frame: (u16, u16),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -590,6 +595,8 @@ impl MFunc {
             kinds: Vec::new(),
             next_label: 0,
             remat: std::collections::HashMap::new(),
+            spill_static: (0, 0),
+            spill_frame: (0, 0),
         }
     }
     pub fn new_unit(&mut self, k: Kind) -> Unit {

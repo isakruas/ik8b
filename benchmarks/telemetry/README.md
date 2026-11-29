@@ -53,27 +53,34 @@ Mean over the 256 seeds, with avr-gcc 7.3.0:
 
 | Level | ik8b cycles | avr-gcc cycles | gcc / ik8b | ik8b size | avr-gcc size |
 |---|---|---|---|---|---|
-| -O0 | 422,997 | 770,995 | 1.82x | 3,242 B | 4,200 B |
-| -O1 | 405,624 | 312,979 | 0.77x | 3,196 B | 3,140 B |
-| -O2 | 324,750 | 315,187 | 0.97x | 3,196 B | 3,386 B |
-| -O3 | 286,120 | 267,983 | 0.94x | 4,418 B | 6,208 B |
+| -O0 | 412,301 | 770,995 | 1.87x | 3,158 B | 4,200 B |
+| -O1 | 302,964 | 312,979 | 1.03x | 3,128 B | 3,140 B |
+| -O2 | 291,208 | 315,187 | 1.08x | 3,496 B | 3,386 B |
+| -O3 | 262,675 | 267,983 | 1.02x | 5,328 B | 6,208 B |
 
 A ratio above 1 means ik8b is faster. ik8b produces correct results at every
-level, and its code is smaller than gcc's at `-O0`, `-O2` and `-O3`. On speed,
-gcc is 3% faster at `-O2` and 6% faster at `-O3`, while ik8b is 1.8x faster
-at `-O0`. ik8b `-O1` has no inlining and no loop passes, so it trails gcc
-`-O1` by 23%.
+level and is faster than gcc at all four: 1.87x at `-O0`, 3% at `-O1`, 8% at
+`-O2` and 2% at `-O3`. Its code is smaller than gcc's at `-O0`, `-O1` and
+`-O3`, and 3% larger at `-O2`.
 
-The remaining gap, measured per function with `vmrun --prof`:
+What closed the gap to gcc (gcc used to be 23% faster at `-O1`, 3% at `-O2`
+and 6% at `-O3`):
 
-- **Parser state addressing.** Most of the gap is in the producer and parser
-  loop in `@main`. ik8b reloads the base address of the parser's state arrays
-  (`ldi r30`/`ldi r31`) before almost every field access, even when Z already
-  holds it.
-- **Pointer parameters spill.** In the virtual machine handler, the payload
-  pointer is spilled to a fixed RAM slot on every iteration.
-- **Unrolled CRC branches.** In the unrolled CRC at `-O3`, the "bit set" path
-  is placed out of line and jumps back, costing two extra branches per set bit.
+- **Promotion of the parser state.** `$ps`, `$cr` and `$cnt` are arrays whose
+  address is passed to `@feed`. Once `@feed` is inlined, nothing else sees the
+  address, so the fields become SSA values in registers instead of RAM slots
+  reloaded through `ldi r30`/`ldi r31` on every access.
+- **Jump threading of the parser.** With the state in a register, each case of
+  the parser's `switch` sets the next state to a constant, so the threader
+  routes it past the loop header straight to the next case's code instead of
+  re-testing the state on every byte.
+- **Live-range splitting.** The inner loop keeps more values alive across the
+  indirect handler call than there are call-saved registers. Instead of
+  spilling them everywhere, the allocator keeps them in registers in the loop
+  and saves them to RAM only around the call.
+- **`-O1` inlining and loop passes.** `-O1` now inlines functions called once,
+  promotes locals, threads jumps and runs the loop passes (rotation, induction
+  variables, invariant hoisting).
 
 ## Reproduce
 

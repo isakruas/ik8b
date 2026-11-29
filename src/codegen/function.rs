@@ -303,6 +303,7 @@ struct BlockData {
 }
 
 /// A function in SSA form.
+#[derive(Clone)]
 pub struct IrFunction {
     pub name: String,
     pub ret_ty: IrType,

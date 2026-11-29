@@ -367,6 +367,383 @@ fn auto_increment(mf: &mut MFunc) -> bool {
     changed
 }
 
+// ------------------------------------------------------ spill-slot forwarding
+
+/// Where an allocator slot byte lives.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum SlotKey {
+    Static(u16),
+    Frame(u8),
+}
+
+fn slot_key(mf: &MFunc, inst: &MI) -> Option<(SlotKey, B, bool)> {
+    let (lo_s, hi_s) = mf.spill_static;
+    let (lo_f, hi_f) = mf.spill_frame;
+    let in_s = |a: u16| a >= lo_s && a < hi_s;
+    let in_f = |o: u8| (o as u16) >= lo_f && (o as u16) < hi_f;
+    match *inst {
+        MI::Lds(d, a) if in_s(a) => Some((SlotKey::Static(a), d, true)),
+        MI::Sts(a, r) if in_s(a) => Some((SlotKey::Static(a), r, false)),
+        MI::Ldd(d, p, o) if p == Y && in_f(o) => Some((SlotKey::Frame(o), d, true)),
+        MI::Std(p, o, r) if p == Y && in_f(o) => Some((SlotKey::Frame(o), r, false)),
+        _ => None,
+    }
+}
+
+/// Store-to-load forwarding and dead-store elimination on the register
+/// allocator's own slots (spill and split slots, which nothing else addresses).
+///
+/// Within a block, a reload of a slot byte whose value is still in a register
+/// (because it was just stored from it or loaded into it) becomes a `mov`, or
+/// disappears when it targets that same register. Stores to slots that are
+/// never read afterwards anywhere in the function are deleted.
+fn forward_spill_slots(mf: &mut MFunc) -> bool {
+    if mf.spill_static.0 == mf.spill_static.1 && mf.spill_frame.0 == mf.spill_frame.1 {
+        return false;
+    }
+    let mut changed = false;
+    let mut avail: Vec<(SlotKey, B)> = Vec::new();
+    let mut i = 0;
+    while i < mf.insts.len() {
+        let inst = mf.insts[i].clone();
+        if matches!(inst, MI::Label(_) | MI::Call { .. } | MI::Raw { .. } | MI::ParCopy(_)) || inst.is_terminator() {
+            avail.clear();
+            i += 1;
+            continue;
+        }
+        if let Some((k, r, load)) = slot_key(mf, &inst) {
+            let r = r.norm();
+            if load {
+                if let Some(&(_, src)) = avail.iter().find(|x| x.0 == k) {
+                    changed = true;
+                    if src == r {
+                        mf.insts.remove(i);
+                        continue;
+                    }
+                    mf.insts[i] = MI::mov(r, src);
+                }
+                avail.retain(|x| x.1 != r);
+                avail.push((k, r));
+            } else {
+                avail.retain(|x| x.0 != k);
+                avail.push((k, r));
+            }
+            i += 1;
+            continue;
+        }
+        // Anything that writes a register invalidates what it held.
+        let mut defs: Vec<B> = Vec::new();
+        inst.operands(&mut |o| match o {
+            Opnd::Byte(b, Role::Def | Role::UseDef, _) => defs.push(b.norm()),
+            Opnd::Word(u, Role::Def | Role::UseDef, _) => {
+                defs.push(lo(u));
+                defs.push(hi(u));
+            }
+            _ => {}
+        });
+        if matches!(inst, MI::Mul(..)) {
+            defs.push(B::r(0));
+            defs.push(B::r(1));
+        }
+        avail.retain(|x| !defs.contains(&x.1));
+        i += 1;
+    }
+    // Dead stores: slot bytes that are never loaded.
+    let loaded: std::collections::HashSet<SlotKey> = mf.insts.iter().filter_map(|x| slot_key(mf, x)).filter(|x| x.2).map(|x| x.0).collect();
+    let before = mf.insts.len();
+    let keep: Vec<bool> = mf.insts.iter().map(|x| !matches!(slot_key(mf, x), Some((k, _, false)) if !loaded.contains(&k))).collect();
+    let mut it = keep.iter();
+    mf.insts.retain(|_| *it.next().unwrap());
+    changed | (mf.insts.len() != before)
+}
+
+// ------------------------------------------------- loop pointer rebasing
+
+/// Rebases a pointer that walks a loop so the loop's own accesses advance it.
+///
+/// A rotated pointer loop typically reads `P+0 .. P+n` and ends with `adiw P, k`
+/// in its latch. Turning the first access of the header into a post-increment
+/// (`ld r, P+`) moves the pointer forward early; every later access of the
+/// iteration is re-encoded relative to the new position (`ldd r, P+(d-1)`, or
+/// `ld r, -P` / `st -P, r` for what was at offset 0), so the latch increment
+/// shrinks by one and usually disappears:
+///
+/// ```text
+///   loop: ld r22, Z        ldd r23, Z+1   cp  brcc skip
+///         st Z, r23        std Z+1, r22
+///   skip: adiw Z, 1        dec r25        brne loop
+/// becomes
+///   loop: ld r22, Z+       ld r23, Z      cp  brcc skip
+///         st -Z, r23       std Z+1, r22   adiw Z, 1
+///   skip: dec r25          brne loop
+/// ```
+///
+/// The pass tracks, for every point of the loop, how far the pointer register is
+/// ahead of its value at the top of the iteration (`delta`): 0 in the header
+/// before the anchor access, 1 on entry to every other block of the loop. A block
+/// that leaves with a different delta (because it used a pre-decrement) gets a
+/// fix-up `adiw`/`sbiw` after its last access. The rewrite is kept only when it
+/// deletes the latch increment and every fix-up sits on a conditional path, so it
+/// is never slower; it requires that the pointer is only touched by plain or
+/// displacement accesses and the one increment, that the loop is only left after
+/// the increment, and that the flags the moved increments write are dead.
+fn rebase_loop_pointers(mf: &mut MFunc) -> bool {
+    let cfg = mra::build_cfg(mf);
+    let n = cfg.blocks.len();
+    if n == 0 {
+        return false;
+    }
+    // Back edges by DFS from the entry block.
+    let mut state = vec![0u8; n];
+    let mut back: Vec<(usize, usize)> = Vec::new();
+    let mut stack: Vec<(usize, usize)> = vec![(0, 0)];
+    state[0] = 1;
+    while let Some(&mut (b, ref mut i)) = stack.last_mut() {
+        if *i < cfg.succs[b].len() {
+            let s = cfg.succs[b][*i];
+            *i += 1;
+            if state[s] == 0 {
+                state[s] = 1;
+                stack.push((s, 0));
+            } else if state[s] == 1 {
+                back.push((b, s));
+            }
+        } else {
+            state[b] = 2;
+            stack.pop();
+        }
+    }
+    for &(latch, header) in &back {
+        if back.iter().filter(|e| e.1 == header).count() != 1 {
+            continue;
+        }
+        let mut body = vec![false; n];
+        body[header] = true;
+        let mut work = vec![latch];
+        while let Some(x) = work.pop() {
+            if !body[x] {
+                body[x] = true;
+                work.extend(cfg.preds[x].iter().copied());
+            }
+        }
+        for p in [Z, Y, X] {
+            if let Some(edits) = plan_rebase(mf, &cfg, header, &body, p) {
+                apply_edits(mf, edits);
+                return true;
+            }
+        }
+    }
+    false
+}
+
+enum Edit {
+    Replace(MI),
+    Delete,
+    InsertAfter(MI),
+}
+
+fn apply_edits(mf: &mut MFunc, mut edits: Vec<(usize, Edit)>) {
+    // Highest index first; at one index the insertion goes in before the replacement.
+    edits.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| matches!(b.1, Edit::InsertAfter(_)).cmp(&matches!(a.1, Edit::InsertAfter(_)))));
+    for (i, e) in edits {
+        match e {
+            Edit::InsertAfter(m) => mf.insts.insert(i + 1, m),
+            Edit::Replace(m) => mf.insts[i] = m,
+            Edit::Delete => {
+                mf.insts.remove(i);
+            }
+        }
+    }
+}
+
+/// An access through `p`: its offset from `p` and a constructor for a new encoding.
+fn ptr_access(inst: &MI, p: Unit) -> Option<(i32, B, bool)> {
+    match *inst {
+        MI::Ld(d, q, PMode::Plain) if q == p => Some((0, d, true)),
+        MI::Ldd(d, q, o) if q == p => Some((o as i32, d, true)),
+        MI::St(q, PMode::Plain, s) if q == p => Some((0, s, false)),
+        MI::Std(q, o, s) if q == p => Some((o as i32, s, false)),
+        _ => None,
+    }
+}
+
+fn encode_access(p: Unit, data: B, load: bool, rel: i32, mode: Option<PMode>) -> Option<MI> {
+    Some(match (mode, load) {
+        (Some(m), true) => MI::Ld(data, p, m),
+        (Some(m), false) => MI::St(p, m, data),
+        (None, _) if rel == 0 => {
+            if load {
+                MI::Ld(data, p, PMode::Plain)
+            } else {
+                MI::St(p, PMode::Plain, data)
+            }
+        }
+        (None, _) if (1..=63).contains(&rel) && p != X => {
+            if load {
+                MI::Ldd(data, p, rel as u8)
+            } else {
+                MI::Std(p, rel as u8, data)
+            }
+        }
+        _ => return None,
+    })
+}
+
+fn step_ptr(p: Unit, by: i32) -> MI {
+    if by > 0 {
+        MI::Adiw(p, by as u8)
+    } else {
+        MI::Sbiw(p, (-by) as u8)
+    }
+}
+
+fn plan_rebase(mf: &MFunc, cfg: &mra::Cfg, header: usize, body: &[bool], p: Unit) -> Option<Vec<(usize, Edit)>> {
+    let n = cfg.blocks.len();
+    // Every mention of `p` in the loop must be an access or the one increment.
+    let mut inc: Option<(usize, usize, i32)> = None; // (block, index, amount)
+    let mut accesses: Vec<(usize, usize)> = Vec::new(); // (block, index)
+    for b in 0..n {
+        if !body[b] {
+            continue;
+        }
+        let (s, e) = cfg.blocks[b];
+        for i in s..e {
+            let inst = &mf.insts[i];
+            if !mentions_word(inst, p) {
+                continue;
+            }
+            if let Some((_, data, _)) = ptr_access(inst, p) {
+                if data.norm() == lo(p) || data.norm() == hi(p) {
+                    return None;
+                }
+                accesses.push((b, i));
+                continue;
+            }
+            match *inst {
+                MI::Adiw(q, k) if q == p && inc.is_none() => inc = Some((b, i, k as i32)),
+                _ => return None,
+            }
+        }
+    }
+    let (inc_blk, inc_at, k) = inc?;
+    // The blocks between the increment and the back edge ("post" region) see the
+    // pointer already advanced by `k`: they may leave the loop but not access `p`.
+    let mut post = vec![false; n];
+    let mut work: Vec<usize> = cfg.succs[inc_blk].iter().copied().filter(|&s| body[s] && s != header).collect();
+    while let Some(x) = work.pop() {
+        if !post[x] {
+            post[x] = true;
+            work.extend(cfg.succs[x].iter().copied().filter(|&s| body[s] && s != header));
+        }
+    }
+    if post[inc_blk] {
+        return None;
+    }
+    // The anchor block: the header, or the end of the chain of access-free,
+    // single-successor blocks it starts (pre-layout code is full of such jumps).
+    let mut chain = vec![header];
+    let mut first = header;
+    while !accesses.iter().any(|a| a.0 == first) && first != inc_blk {
+        let ss: Vec<usize> = cfg.succs[first].iter().copied().filter(|&s| body[s]).collect();
+        if ss.len() != 1 || cfg.succs[first].len() != 1 || ss[0] == header || chain.contains(&ss[0]) {
+            return None;
+        }
+        first = ss[0];
+        chain.push(first);
+    }
+    if chain[1..].iter().any(|&c| cfg.preds[c].len() != 1) {
+        return None;
+    }
+    for b in 0..n {
+        if !body[b] {
+            continue;
+        }
+        if post[b] {
+            if cfg.preds[b].iter().any(|&q| q != inc_blk && !post[q]) {
+                return None;
+            }
+        } else if b != inc_blk && cfg.succs[b].iter().any(|&s| !body[s]) {
+            return None; // an early exit would see a different pointer value
+        }
+    }
+    if accesses.iter().any(|&(b, i)| post[b] || (b == inc_blk && i > inc_at)) {
+        return None;
+    }
+    let anchor = accesses.iter().filter(|&&(b, _)| b == first).map(|x| x.1).min()?;
+    let (a_off, a_data, a_load) = ptr_access(&mf.insts[anchor], p)?;
+    if a_off != 0 || k < 1 || !flags_dead_after(&mf.insts, inc_at) {
+        return None;
+    }
+    // Does block `x` lie on every path from the header to the increment?
+    let on_every_path = |x: usize| -> bool {
+        if chain.contains(&x) || x == inc_blk {
+            return true;
+        }
+        let mut seen = vec![false; n];
+        let mut work = vec![header];
+        while let Some(y) = work.pop() {
+            if y == x || seen[y] || !body[y] {
+                continue;
+            }
+            if y == inc_blk {
+                return false;
+            }
+            seen[y] = true;
+            for &s in &cfg.succs[y] {
+                if s != header {
+                    work.push(s);
+                }
+            }
+        }
+        true
+    };
+    let mut edits: Vec<(usize, Edit)> = Vec::new();
+    for b in 0..n {
+        if !body[b] || post[b] {
+            continue;
+        }
+        let (s, e) = cfg.blocks[b];
+        let mut delta: i32 = if chain.contains(&b) { 0 } else { 1 };
+        let mut last_access: Option<usize> = None;
+        for i in s..e {
+            if i == inc_at {
+                // Only worth it when the increment goes away entirely.
+                if k != delta {
+                    return None;
+                }
+                edits.push((i, Edit::Delete));
+                delta = k;
+                continue;
+            }
+            let Some((off, data, load)) = ptr_access(&mf.insts[i], p) else { continue };
+            last_access = Some(i);
+            let rel = off - delta;
+            let new = if i == anchor {
+                delta += 1;
+                encode_access(p, a_data, a_load, 0, Some(PMode::PostInc))?
+            } else if let Some(m) = encode_access(p, data, load, rel, None) {
+                m
+            } else if rel == -1 {
+                delta -= 1;
+                encode_access(p, data, load, 0, Some(PMode::PreDec))?
+            } else {
+                return None;
+            };
+            edits.push((i, Edit::Replace(new)));
+        }
+        let feeds_chain = chain.contains(&b) && b != first;
+        if b != inc_blk && !feeds_chain && delta != 1 {
+            // A fix-up runs on this path only; it must not run on every iteration.
+            let at = last_access?;
+            if on_every_path(b) || !flags_dead_after(&mf.insts, at) {
+                return None;
+            }
+            edits.push((at, Edit::InsertAfter(step_ptr(p, 1 - delta))));
+        }
+    }
+    Some(edits)
+}
+
 /// Peephole driver. `two_way` is true once blocks are laid out but branches
 /// are still in two-way form.
 pub fn run(mf: &mut MFunc, feat: &Features, _two_way: bool) {
@@ -374,8 +751,14 @@ pub fn run(mf: &mut MFunc, feat: &Features, _two_way: bool) {
         let mut changed = mra::dce(mf);
         changed |= compare_elim(mf, feat);
         changed |= word_immediates(mf, feat);
+        if !std::env::var("IK8B_SKIP").map(|v| v.split(',').any(|p| p == "spillfwd")).unwrap_or(false) {
+            changed |= forward_spill_slots(mf);
+        }
         if feat.adiw {
             changed |= auto_increment(mf);
+            if !_two_way {
+                changed |= rebase_loop_pointers(mf);
+            }
         }
         if !changed {
             break;
