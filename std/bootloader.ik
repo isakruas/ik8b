@@ -458,7 +458,7 @@ const BL_WAIT_INNER: u16 = 2000
     @bl_spm(SPM_ERASE, $addr, 0)
     ram imut $words: u16 = PAGE_SIZE / 2
     loop 0..$words -> $k {
-        @bl_spm(SPM_FILL, $addr + ($k * 2), *($data + ($k * 2)))
+        @bl_spm(SPM_FILL, $addr + ($k * 2), *($data + $k))
     }
     @bl_spm(SPM_WRITE, $addr, 0)
     @bl_spm(SPM_RWW, 0, 0)

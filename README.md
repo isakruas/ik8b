@@ -39,7 +39,7 @@ its target, e.g. `target atmega328p`.
 
 ### Commands
 ```bash
-./ik8b build <file.ik> [-o <out.hex>] [--emit <hex|ir>] [--report]
+./ik8b build <file.ik> [-o <out.hex>] [-O0|-O1|-O2] [--emit <hex|ir|asm>] [--report]
 ./ik8b run   <file.ik>                   # compile, then simulate
 ./ik8b sim   <file.hex> --mcu <device>   # simulate an existing HEX
 ./ik8b devices                           # list supported targets
@@ -58,7 +58,9 @@ make clean
 ```bash
 make test               # compile + simulate the suite across all fitting MCUs
 make test-interrupts    # validate interrupt-vector binding for all devices
-make benchmark          # compare against avr-gcc C / asm
+make benchmark          # legacy comparison against avr-gcc C / asm
+(cd benchmarks/suite && make)   # 12-kernel suite vs avr-gcc -Os/-O2/-O3 on simavr
+tests/diagnostics/run.sh         # compiler error/warning messages
 ```
 
 ## Documentation

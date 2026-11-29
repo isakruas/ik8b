@@ -103,47 +103,51 @@ impl CodeGenerator {
         }
     }
 
-    /// Emits a startup loop that clears the entire SRAM [sram_start, RAMEND] to
-    /// zero before @main runs. The AVR does NOT clear RAM on reset, so without
-    /// this a program observes power-on garbage in any location it reads before
-    /// writing -- making behaviour diverge between the (zeroed) simulator and
-    /// real silicon. This mirrors avr-libc's crt0, which zeroes .bss. It also
-    /// leaves r1 == 0 (the AVR zero-register convention). Runs after SP is set
-    /// and before the call to @main; uses only r1/r18/X, all free at reset.
+    /// Emits the startup data initialisation: establishes the zero register and
+    /// clears the statically allocated SRAM region `[sram_start, sram_free_ptr)`
+    /// (the equivalent of crt0 clearing `.bss`). With `zero_all_sram` set, the
+    /// whole SRAM up to RAMEND is cleared instead, for programs that use
+    /// fixed-address memory outside the compiler's region and expect it zeroed.
     fn emit_clear_sram(&mut self) {
         let Some(dev) = crate::devices::lookup_device(&self.device_name) else {
             return;
         };
+        let rc = self.target_core == TargetCore::AVRrc;
+        let eor = |rd: u16| 0x2400 | ((rd & 0x10) << 5) | ((rd & 0x10) << 4) | ((rd & 0x0F) << 4) | (rd & 0x0F);
+        let zero: u16 = if rc { 16 } else { 1 };
+        self.emit(Pass1Inst::Op(eor(zero))); // clr <zero>
         if dev.sram_size == 0 {
             return;
         }
-        let start = dev.sram_start as u32;
-        let end = start + dev.sram_size as u32; // one past RAMEND
-        let lo_s = (start & 0xFF) as u16;
-        let hi_s = ((start >> 8) & 0xFF) as u16;
-        let lo_e = (end & 0xFF) as u16;
-        let hi_e = ((end >> 8) & 0xFF) as u16;
-        let ldi = |rd: u16, k: u16| 0xE000 | ((k & 0xF0) << 4) | (((rd - 16) & 0x0F) << 4) | (k & 0x0F);
-        let eor = |rd: u16| 0x2400 | ((rd & 0x10) << 5) | ((rd & 0x10) << 4) | ((rd & 0x0F) << 4) | (rd & 0x0F);
-        let cpc = |rd: u16, rr: u16| {
-            0x0400 | ((rr & 0x10) << 5) | ((rd & 0x10) << 4) | ((rd & 0x0F) << 4) | (rr & 0x0F)
-        };
-        // The reduced AVRrc core has no r0/r1, so clear through r16 there; the
-        // classic cores keep the r1 == 0 zero-register convention.
-        let (zero, endhi) = if self.target_core == TargetCore::AVRrc {
-            (16u16, 17u16)
+        let start = self.sram_start as u32;
+        let end = if self.zero_all_sram {
+            dev.sram_start as u32 + dev.sram_size
         } else {
-            (1u16, 18u16)
+            self.sram_free_ptr as u32
         };
-        self.emit(Pass1Inst::Op(eor(zero))); // clr <zero> (zero source + zero-register)
-        self.emit(Pass1Inst::Op(ldi(endhi, hi_e))); // <endhi> = hi(RAMEND+1)
-        self.emit(Pass1Inst::Op(ldi(26, lo_s))); // XL = lo(sram_start)
-        self.emit(Pass1Inst::Op(ldi(27, hi_s))); // XH = hi(sram_start)
-        // loop: st X+, <zero> ; cpi r26, lo(end) ; cpc r27, <endhi> ; brne loop (-4)
-        self.emit(Pass1Inst::Op(0x920D | (zero << 4))); // st X+, <zero>
-        self.emit(Pass1Inst::Op(0x3000 | ((lo_e & 0xF0) << 4) | (10 << 4) | (lo_e & 0x0F))); // cpi r26, lo(end)
-        self.emit(Pass1Inst::Op(cpc(27, endhi))); // cpc r27, <endhi>
-        self.emit(Pass1Inst::Op(0xF7E1)); // brne -4 -> st X+
+        if end <= start {
+            return;
+        }
+        let count = end - start;
+        let ldi = |rd: u16, k: u16| 0xE000 | ((k & 0xF0) << 4) | (((rd - 16) & 0x0F) << 4) | (k & 0x0F);
+        self.emit(Pass1Inst::Op(ldi(26, (start & 0xFF) as u16))); // XL
+        self.emit(Pass1Inst::Op(ldi(27, ((start >> 8) & 0xFF) as u16))); // XH
+        if count <= 256 {
+            // loop: st X+, zero ; dec r24 ; brne loop
+            self.emit(Pass1Inst::Op(ldi(24, (count & 0xFF) as u16)));
+            self.emit(Pass1Inst::Op(0x920D | (zero << 4)));
+            self.emit(Pass1Inst::Op(0x958A)); // dec r24
+            self.emit(Pass1Inst::Op(0xF7E9)); // brne -3
+        } else {
+            // loop: st X+, zero ; cpi r26, lo(end) ; cpc r27, r24 ; brne loop
+            let lo_e = (end & 0xFF) as u16;
+            let hi_e = ((end >> 8) & 0xFF) as u16;
+            self.emit(Pass1Inst::Op(ldi(24, hi_e)));
+            self.emit(Pass1Inst::Op(0x920D | (zero << 4)));
+            self.emit(Pass1Inst::Op(0x3000 | ((lo_e & 0xF0) << 4) | (10 << 4) | (lo_e & 0x0F))); // cpi r26
+            self.emit(Pass1Inst::Op(0x0400 | (1 << 9) | (1 << 8) | (11 << 4) | 8)); // cpc r27, r24
+            self.emit(Pass1Inst::Op(0xF7E1)); // brne -4
+        }
     }
 
     /// Emits reset/interrupt vectors plus the startup trampoline.
@@ -219,18 +223,13 @@ impl CodeGenerator {
         }
 
         let interrupt_bindings = self.collect_interrupt_bindings(&ast)?;
-        self.emit_startup(&interrupt_bindings);
 
         let reachable = self.compute_reachable_functions(&ast);
 
         // Lower only the reachable functions (type inference still has full context via
         // ProgramInfo, which is built from the whole AST), then optimize each.
         let lowered = build_ast::lower_program(&ast, &reachable, &mut self.warnings)?;
-        let mut ir_funcs: HashMap<String, function::IrFunction> = HashMap::new();
-        for f in lowered {
-            let name = f.name.clone();
-            ir_funcs.insert(name, opt::optimize(f));
-        }
+        let ir_funcs: HashMap<String, function::IrFunction> = mid::run_program(lowered);
 
         // Allocate RAM string literals (`$str:`) in SRAM (initialized by @main at startup),
         // and collect flash-resident strings (`$fstr:`) for emission into the flash image
@@ -268,7 +267,7 @@ impl CodeGenerator {
         }
         for node in &ast {
             if let ASTNode::Func { name, .. } = node {
-                if name != "@main" && reachable.contains(name) {
+                if name != "@main" && reachable.contains(name) && ir_funcs.contains_key(name) {
                     order.push((name.clone(), false));
                 }
             }
@@ -286,34 +285,25 @@ impl CodeGenerator {
         // bytes — when ik8bvm models that, switch on flash_size here too.
         let ret_addr_bytes = 2u8;
 
-        // Emit every function, keeping its symbolic stream so identical-code folding can drop
-        // exact duplicates before they reach the flash image. (name, is_isr, sram_used, insts)
-        let mut fn_streams: Vec<(String, bool, u16, Vec<Pass1Inst>)> = Vec::new();
-        for (idx, (name, is_isr)) in order.iter().enumerate() {
-            let f = ir_funcs
-                .get(name)
-                .ok_or_else(|| format!("no IR for {}", name))?;
-            let emitted = emit_avr::emit_function(
-                f,
-                name,
-                self.target_core,
-                sram_cursor,
-                eeprom_cursor,
-                name == "@main",
-                *is_isr,
-                idx,
-                &consts,
-                &str_data,
-                ret_addr_bytes,
-            )?;
-            // Reserve the SRAM region the function actually used, including spill slots.
-            sram_cursor += emitted.sram_used;
-            eeprom_cursor += emitted.eeprom_used;
-            // Peak register pressure across functions; total spills program-wide.
-            self.regs_used = self.regs_used.max(emitted.regs_used);
-            self.spills += emitted.spills;
-            fn_streams.push((name.clone(), *is_isr, emitted.sram_used, emitted.insts));
-        }
+        // Compile the whole program: callees first, each publishing the registers it
+        // overwrites. (name, is_isr, sram_used, insts) streams feed identical-code folding.
+        let program = backend::compile_program(
+            &ir_funcs,
+            &order,
+            self.target_core,
+            sram_cursor,
+            eeprom_cursor,
+            &consts,
+            &str_data,
+            ret_addr_bytes,
+        )?;
+        sram_cursor = program.sram_end;
+        eeprom_cursor = program.eeprom_end;
+        self.regs_used = program.regs_used;
+        self.spills = program.spills;
+        self.listing = program.listing;
+        let fn_streams = program.streams;
+        let _ = &mut eeprom_cursor;
 
         // Identical-code folding (ICF): functions whose emitted bodies are byte-for-byte
         // identical (modulo their own unique labels) are merged — one copy is kept and the
@@ -364,7 +354,7 @@ impl CodeGenerator {
             );
         }
         if uses_fmul || uses_fdiv {
-            for inst in emit_avr::fixed_point_runtime() {
+            for inst in mrt::fixed_point_runtime() {
                 self.emit(inst);
             }
         }
@@ -384,8 +374,20 @@ impl CodeGenerator {
             }
         }
 
+        for name in &program.runtime {
+            for inst in mrt::emit(name) {
+                self.emit(inst);
+            }
+        }
+
         self.sram_free_ptr = sram_cursor;
         self.eeprom_free_ptr = eeprom_cursor;
+
+        // Startup code goes first in the image but is generated last, once the
+        // static data size is known.
+        let body = std::mem::take(&mut self.instructions);
+        self.emit_startup(&interrupt_bindings);
+        self.instructions.extend(body);
         self.validate_hardware_aliases(&ast)?;
 
         // Refuse layouts with no headroom for the call stack. The stack grows down from
@@ -505,6 +507,7 @@ fn collect_calls_stmt(stmt: &Stmt, out: &mut HashSet<String>) {
             }
         }
         Stmt::ExprStmt { expr } => collect_calls_expr(expr, out),
+        Stmt::Line(_) => {}
     }
 }
 

@@ -40,6 +40,9 @@ pub struct ProgramInfo {
     /// intrinsic that needs a register *address* as a compile-time literal (e.g.
     /// `@spm`'s SPMCSR operand) accept a per-device hardware-register constant.
     pub const_addr: HashMap<String, i32>,
+    /// True when `@main` is referenced anywhere besides its definition (called or
+    /// address-taken), i.e. its body may run more than once per reset.
+    pub main_referenced: bool,
 }
 
 impl ProgramInfo {
@@ -69,11 +72,13 @@ impl ProgramInfo {
                 ASTNode::Isr { .. } => {}
             }
         }
+        let main_referenced = format!("{:?}", ast).matches("\"@main\"").count() > 1;
         ProgramInfo {
             fn_ret,
             fn_params,
             const_ty,
             const_addr,
+            main_referenced,
         }
     }
 
@@ -188,6 +193,13 @@ fn lower_function(
 
     lo.lower_block(body)?;
 
+    if ret_ty != "void" && !ret_ty.is_empty() && !always_returns(body) {
+        lo.warnings.push(format!(
+            "function '{}' can reach its end without a `return`; it then returns 0",
+            name
+        ));
+    }
+
     // A fall-through end with no explicit return: emit a void/zero return.
     if !lo.b.is_filled(lo.b.current_block()) {
         let rv = lo.ret_ty_default();
@@ -198,7 +210,21 @@ fn lower_function(
     Ok(lo.b.finalize())
 }
 
+/// Whether every path through `stmts` ends in `return` or an endless loop.
+fn always_returns(stmts: &[Stmt]) -> bool {
+    stmts.iter().rev().find(|s| !matches!(s, Stmt::Line(_))).map_or(false, |s| match s {
+        Stmt::Return { .. } | Stmt::LoopInfinite { .. } => true,
+        Stmt::Conditional { then_block, else_block: Some(e), .. } => always_returns(then_block) && always_returns(e),
+        Stmt::Switch { cases, default: Some(d), .. } => {
+            always_returns(d) && cases.iter().all(|(_, b)| always_returns(b))
+        }
+        _ => false,
+    }) || stmts.iter().any(|s| matches!(s, Stmt::Return { .. } | Stmt::LoopInfinite { .. }))
+}
+
 struct Lower<'a> {
+    /// Source line of the statement being lowered (0 = unknown).
+    line: usize,
     b: Builder,
     info: &'a ProgramInfo,
     ret_ty: IrType,
@@ -214,11 +240,14 @@ struct Lower<'a> {
     /// into `CodeGenerator::warnings` so front ends decide how to present them.
     warnings: Vec<String>,
     temp_id: u32,
+    /// Nesting depth of loop statements at the point being lowered.
+    loop_depth: u32,
 }
 
 impl<'a> Lower<'a> {
     fn new(name: &str, ret_ty: IrType, info: &'a ProgramInfo) -> Self {
         Lower {
+            line: 0,
             b: Builder::new(name, ret_ty),
             info,
             ret_ty,
@@ -230,6 +259,7 @@ impl<'a> Lower<'a> {
             narrow_warned: HashSet::new(),
             warnings: Vec::new(),
             temp_id: 0,
+            loop_depth: 0,
         }
     }
 
@@ -348,6 +378,16 @@ impl<'a> Lower<'a> {
         IrType::U8
     }
 
+    /// Whether `e` is pointer-valued (a pointer variable, an address-of, or
+    /// pointer +/- integer), for element-scaled pointer arithmetic.
+    fn is_ptr_expr(&self, e: &Expr) -> bool {
+        match e {
+            Expr::VarRef(name) => self.var_decl.get(name).map_or(false, |d| d.starts_with("ptr ")),
+            Expr::BinOp { left, op, .. } if op == "+" || op == "-" => self.is_ptr_expr(left),
+            _ => false,
+        }
+    }
+
     /// Pointee type of a pointer-valued expression (for `*p`).
     fn pointee_ty(&self, ptr: &Expr) -> IrType {
         match ptr {
@@ -410,13 +450,28 @@ impl<'a> Lower<'a> {
                 self.b.seal_block(cont);
                 self.b.switch_to_block(cont);
             }
-            self.lower_stmt(s)?;
+            if let Err(e) = self.lower_stmt(s) {
+                return Err(self.at_line(e));
+            }
         }
         Ok(())
     }
 
+    /// Appends the current source line to an error that does not carry one yet.
+    fn at_line(&self, e: String) -> String {
+        if self.line == 0 || e.contains(" line ") || e.contains("\n") {
+            e
+        } else {
+            format!("{} (line {})", e, self.line)
+        }
+    }
+
     fn lower_stmt(&mut self, s: &Stmt) -> Result<(), String> {
         match s {
+            Stmt::Line(l) => {
+                self.line = *l;
+                Ok(())
+            }
             Stmt::VarDecl { name, ty, expr, .. } => {
                 self.var_decl.insert(name.clone(), ty.clone());
                 let it = IrType::from_decl(ty);
@@ -449,7 +504,12 @@ impl<'a> Lower<'a> {
                         // (RAM is not zeroed at reset). A LOOP is used rather than unrolled
                         // stores so a large array (e.g. `u8[128]`) does not explode into
                         // hundreds of instructions / register pressure.
-                        self.lower_array_init(name, slot, ty, expr)?;
+                        // Exception: the startup code clears every static slot, so a
+                        // zero fill that runs once (top level of `@main`) is redundant.
+                        let once = self.fn_name == "@main" && self.loop_depth == 0 && !self.info.main_referenced;
+                        if !(once && matches!(expr, Expr::Literal(0))) {
+                            self.lower_array_init(name, slot, ty, expr)?;
+                        }
                     }
                 } else {
                     // Coerce to the declared type so a wider initializer narrows
@@ -481,7 +541,12 @@ impl<'a> Lower<'a> {
             } => self.lower_switch(expr, cases, default.as_deref()),
             Stmt::Return { val } => {
                 let rv = match val {
-                    Some(e) => Some(self.lower_expr(e, Some(self.ret_ty))?),
+                    Some(e) => {
+                        // Convert to the declared return type (a narrower value is
+                        // sign- or zero-extended according to its own type).
+                        let v = self.lower_expr(e, Some(self.ret_ty))?;
+                        if matches!(self.ret_ty, IrType::Void) { Some(v) } else { Some(self.coerce_to(v, self.ret_ty)) }
+                    }
                     None => self.ret_ty_default(),
                 };
                 self.b.ret(rv);
@@ -707,7 +772,10 @@ impl<'a> Lower<'a> {
 
         self.b.seal_block(bodyb);
         self.b.switch_to_block(bodyb);
-        self.lower_block(body)?;
+        self.loop_depth += 1;
+        let r = self.lower_block(body);
+        self.loop_depth -= 1;
+        r?;
         if !self.b.is_filled(self.b.current_block()) {
             let iv2 = self.b.use_var(var);
             let one = self.b.iconst(1, ity);
@@ -726,7 +794,10 @@ impl<'a> Lower<'a> {
         let header = self.b.create_block();
         self.b.jump(header);
         self.b.switch_to_block(header);
-        self.lower_block(body)?;
+        self.loop_depth += 1;
+        let r = self.lower_block(body);
+        self.loop_depth -= 1;
+        r?;
         if !self.b.is_filled(self.b.current_block()) {
             self.b.jump(header);
         }
@@ -1017,6 +1088,19 @@ impl<'a> Lower<'a> {
                         .ok_or_else(|| "fixed-point routine returned void".to_string());
                 }
                 let bop = bin_op(op).ok_or_else(|| format!("unsupported binary op '{}'", op))?;
+                // Pointer arithmetic is in element units: `$p + $i` on a `ptr ram u16`
+                // advances by 2 * $i bytes.
+                let mut r = r;
+                if (op == "+" || op == "-")
+                    && self.is_ptr_expr(left)
+                    && !self.is_ptr_expr(right)
+                {
+                    let esz = self.pointee_ty(left).bytes().max(1) as i64;
+                    if esz > 1 {
+                        let k = self.b.iconst(esz, ty);
+                        r = self.b.binary(BinOp::Mul, r, k, ty);
+                    }
+                }
                 Ok(self.b.binary(bop, l, r, ty))
             }
             Expr::UnaryOp { op, expr } => {
@@ -1190,6 +1274,19 @@ impl<'a> Lower<'a> {
         }
         let ety = self.elem_ty(base);
         let elem_size = ety.bytes().max(1);
+        if let (Some(decl), Expr::Literal(k)) = (self.var_decl.get(&name), index) {
+            let len = decl
+                .split_once('[')
+                .and_then(|(_, r)| r.trim_end_matches(']').trim().parse::<i64>().ok());
+            if let Some(len) = len {
+                if (*k as i64) < 0 || (*k as i64) >= len {
+                    return Err(format!(
+                        "Semantic Error: index {} is out of bounds for '{}' (length {}) in function '{}'",
+                        k, name, len, self.fn_name
+                    ));
+                }
+            }
+        }
 
         // Base address: a named array is slot-backed; a pointer variable holds an address.
         let base_addr = if self.slot_backed.contains(&name) || self.var_decl.get(&name).map_or(false, |d| d.contains('[')) {
@@ -1267,6 +1364,19 @@ impl<'a> Lower<'a> {
         }
 
         let param_tys = self.info.fn_params.get(name).cloned();
+        if let Some(p) = &param_tys {
+            if p.len() != args.len() {
+                return Err(format!(
+                    "Semantic Error: '{}' takes {} argument{}, but {} {} given in function '{}'",
+                    name,
+                    p.len(),
+                    if p.len() == 1 { "" } else { "s" },
+                    args.len(),
+                    if args.len() == 1 { "was" } else { "were" },
+                    self.fn_name
+                ));
+            }
+        }
         let mut avals = Vec::with_capacity(args.len());
         for (i, a) in args.iter().enumerate() {
             // `@spm`'s first operand is the SPMCSR *address*, which the backend needs

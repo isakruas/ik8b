@@ -47,6 +47,8 @@ pub enum Stmt {
     Return { val: Option<Expr> },
     /// An expression executed solely for its side effects (e.g. a subroutine call).
     ExprStmt { expr: Expr },
+    /// Source line of the statement that follows (diagnostics only; emits nothing).
+    Line(usize),
 }
 
 /// Represents an expression that evaluates to a value.
@@ -549,6 +551,7 @@ impl Parser {
                 }
             }
 
+            stmts.push(Stmt::Line(tok.line));
             stmts.push(self.parse_statement()?);
         }
         self.consume(Some(TokenKind::Symbol("}".to_string())))?;

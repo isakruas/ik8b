@@ -88,7 +88,10 @@ Pointer arithmetic works in element units and is commonly used to walk buffers:
 
 .. code-block:: text
 
-   *($p + 1) -> $next     # the byte after *$p
+   *($p + 1) -> $next     # the element after *$p
+
+The offset counts elements, not bytes: on a ``ptr ram u16``, ``$p + 1`` is two
+bytes past ``$p``.
 
 String declarations
 ===================

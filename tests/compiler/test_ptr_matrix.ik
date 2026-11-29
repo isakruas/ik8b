@@ -18,6 +18,10 @@
     return $p
 }
 
+@st16($p: ptr ram u16, $i: u8, $v: u16) {
+    $v -> *($p + $i)
+}
+
 @main {
     ram mut $ok: u8 = 1
 
@@ -60,6 +64,27 @@
     ram ptr u8 $pa = &$arr8[0]
     42 -> *($pa + 1)
     ? $arr8[1] != 42 {
+        0 -> $ok
+    }
+
+    # u16 pointer arithmetic is in element units (param and local pointers)
+    ram mut $w16: u16[4] = 0
+    @st16(&$w16, 2, 0xA55A)
+    ? $w16[2] != 0xA55A {
+        0 -> $ok
+    }
+    ram ptr u16 $pw = &$w16[0]
+    0x1357 -> *($pw + 3)
+    ? $w16[3] != 0x1357 {
+        0 -> $ok
+    }
+    ? *($pw + 2) != 0xA55A {
+        0 -> $ok
+    }
+    ? *($pw + 1 + 2) != 0x1357 {
+        0 -> $ok
+    }
+    ? $w16[1] != 0 {
         0 -> $ok
     }
 

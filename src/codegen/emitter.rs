@@ -29,6 +29,8 @@ impl CodeGenerator {
             regs_used: 0,
             spills: 0,
             warnings: Vec::new(),
+            listing: String::new(),
+            zero_all_sram: false,
         }
     }
 

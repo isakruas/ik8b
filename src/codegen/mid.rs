@@ -1,0 +1,2250 @@
+// Copyright 2026 The ik8b Authors.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! Mid-end optimizer over the SSA IR.
+//!
+//! Passes (all target independent, all on block-parameter SSA):
+//!
+//! * `instcombine` — algebraic identities, constant-branch folding and, most
+//!   important on an 8-bit core, *narrowing*: 16-bit arithmetic whose upper byte is
+//!   never observed is rewritten into 8-bit arithmetic.
+//! * `gvn` — dominator-scoped global value numbering of pure instructions.
+//! * `rotate_loops` — loop inversion (while → guarded do-while), so a loop pays one
+//!   conditional branch per iteration and the entry test can be folded.
+//! * `strength_reduce` — affine expressions of an induction variable (`base + k*i +
+//!   c`) become their own induction variables; the exit test of a counted loop is
+//!   rewritten into a down-counter (`dec` / `brne`), or the counter is narrowed to
+//!   one byte when its trip count allows.
+//! * `narrow_phis` — demanded-bits narrowing of loop-carried 16-bit values whose
+//!   high byte is never read.
+//! * `licm` — hoisting of loop-invariant computations.
+//!
+//! Every pass leaves cleanup (dead code, unreachable blocks, dead block parameters,
+//! constant folding) to `opt::optimize`, which rebuilds the function.
+
+use super::function::{
+    BinOp, Block, CastOp, Cond, Inst, InstData, IrFunction, UnOp, Value, ValueDef,
+};
+use super::opt;
+use super::types::{IrType, Width};
+use std::collections::{HashMap, HashSet};
+
+// ----------------------------------------------------------------------------------
+// Small helpers
+// ----------------------------------------------------------------------------------
+
+fn wrap(v: i64, ty: IrType) -> i64 {
+    match ty {
+        IrType::Bool => (v != 0) as i64,
+        _ => match ty.width() {
+            Width::W8 => {
+                if ty.is_signed() {
+                    v as i8 as i64
+                } else {
+                    (v as u8) as i64
+                }
+            }
+            Width::W16 => {
+                if ty.is_signed() {
+                    v as i16 as i64
+                } else {
+                    (v as u16) as i64
+                }
+            }
+        },
+    }
+}
+
+fn is_plain(ty: IrType) -> bool {
+    matches!(ty, IrType::Int { frac: 0, .. } | IrType::Ptr { .. })
+}
+
+fn is_plain_int(ty: IrType) -> bool {
+    matches!(ty, IrType::Int { frac: 0, .. })
+}
+
+fn is_unsigned(ty: IrType) -> bool {
+    matches!(ty, IrType::Int { signed: false, frac: 0, .. } | IrType::Ptr { .. } | IrType::Bool)
+}
+
+/// True when a value of type `b` can replace a value of type `a` everywhere.
+fn compatible(a: IrType, b: IrType) -> bool {
+    a == b || (is_plain(a) && is_plain(b) && a.width() == b.width() && is_unsigned(a) && is_unsigned(b))
+}
+
+fn is_w16(ty: IrType) -> bool {
+    is_plain(ty) && ty.width() == Width::W16
+}
+
+fn def_inst(f: &IrFunction, v: Value) -> Option<Inst> {
+    match f.value_def(v) {
+        ValueDef::Result(i) => Some(i),
+        _ => None,
+    }
+}
+
+fn def_data(f: &IrFunction, v: Value) -> Option<&InstData> {
+    def_inst(f, v).map(|i| f.inst_data(i))
+}
+
+fn cst(f: &IrFunction, v: Value) -> Option<i64> {
+    match def_data(f, v) {
+        Some(InstData::Iconst(c)) => Some(*c),
+        _ => None,
+    }
+}
+
+fn resolve(alias: &HashMap<Value, Value>, mut v: Value) -> Value {
+    let mut n = 0;
+    while let Some(&w) = alias.get(&v) {
+        v = w;
+        n += 1;
+        if n > 10_000 {
+            break;
+        }
+    }
+    v
+}
+
+fn replace_uses(f: &mut IrFunction, alias: &HashMap<Value, Value>) {
+    if alias.is_empty() {
+        return;
+    }
+    for i in 0..f.num_insts() {
+        f.inst_data_mut(Inst(i as u32)).for_each_arg_mut(|v| *v = resolve(alias, *v));
+    }
+}
+
+fn result_ty(f: &IrFunction, i: Inst) -> IrType {
+    f.inst_result(i).map(|v| f.value_type(v)).unwrap_or(IrType::Void)
+}
+
+/// Inserts a new instruction before the terminator of `b`.
+fn emit_before_term(f: &mut IrFunction, b: Block, data: InstData, ty: IrType) -> Value {
+    let (i, v) = f.create_inst(data, ty);
+    let list = f.block_insts_mut(b);
+    let pos = list.len().saturating_sub(1);
+    list.insert(pos, i);
+    v.expect("value-producing instruction")
+}
+
+fn emit_at_start(f: &mut IrFunction, b: Block, data: InstData, ty: IrType) -> Value {
+    let (i, v) = f.create_inst(data, ty);
+    f.block_insts_mut(b).insert(0, i);
+    v.expect("value-producing instruction")
+}
+
+/// Mutable access to the argument list a terminator of `b` passes to `target`.
+fn with_args_to(f: &mut IrFunction, b: Block, target: Block, mut g: impl FnMut(&mut Vec<Value>)) {
+    let t = f.terminator(b).expect("terminated block");
+    match f.inst_data_mut(t) {
+        InstData::Jump { target: tg, args } => {
+            if *tg == target {
+                g(args)
+            }
+        }
+        InstData::Branch { then_blk, then_args, else_blk, else_args, .. } => {
+            if *then_blk == target {
+                g(then_args)
+            }
+            if *else_blk == target {
+                g(else_args)
+            }
+        }
+        _ => {}
+    }
+}
+
+fn args_to(f: &IrFunction, b: Block, target: Block) -> Option<Vec<Value>> {
+    let t = f.terminator(b)?;
+    match f.inst_data(t) {
+        InstData::Jump { target: tg, args } if *tg == target => Some(args.clone()),
+        InstData::Branch { then_blk, then_args, else_blk, else_args, .. } => {
+            if *then_blk == target {
+                Some(then_args.clone())
+            } else if *else_blk == target {
+                Some(else_args.clone())
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+// ----------------------------------------------------------------------------------
+// CFG, dominators, loops
+// ----------------------------------------------------------------------------------
+
+pub struct Cfg {
+    pub rpo: Vec<Block>,
+    rpo_idx: Vec<usize>,
+    pub preds: Vec<Vec<Block>>,
+    idom: Vec<usize>,
+}
+
+const NONE: usize = usize::MAX;
+
+impl Cfg {
+    pub fn new(f: &IrFunction) -> Cfg {
+        let n = f.num_blocks();
+        let mut visited = vec![false; n];
+        let mut post = Vec::new();
+        let mut stack: Vec<(Block, usize)> = vec![(f.entry, 0)];
+        visited[f.entry.index()] = true;
+        while let Some((b, i)) = stack.pop() {
+            let succs = f.successors(b);
+            if i < succs.len() {
+                stack.push((b, i + 1));
+                let s = succs[i];
+                if !visited[s.index()] {
+                    visited[s.index()] = true;
+                    stack.push((s, 0));
+                }
+            } else {
+                post.push(b);
+            }
+        }
+        post.reverse();
+        let rpo = post;
+        let mut rpo_idx = vec![NONE; n];
+        for (i, b) in rpo.iter().enumerate() {
+            rpo_idx[b.index()] = i;
+        }
+        let mut preds = vec![Vec::new(); n];
+        for &b in &rpo {
+            for s in f.successors(b) {
+                if !preds[s.index()].contains(&b) {
+                    preds[s.index()].push(b);
+                }
+            }
+        }
+        // Cooper–Harvey–Kennedy iterative dominators (indices in RPO space).
+        let mut idom = vec![NONE; rpo.len()];
+        if !rpo.is_empty() {
+            idom[0] = 0;
+        }
+        let mut changed = true;
+        while changed {
+            changed = false;
+            for i in 1..rpo.len() {
+                let b = rpo[i];
+                let mut new = NONE;
+                for p in &preds[b.index()] {
+                    let pi = rpo_idx[p.index()];
+                    if idom[pi] == NONE {
+                        continue;
+                    }
+                    new = if new == NONE { pi } else { Self::intersect(&idom, pi, new) };
+                }
+                if new != idom[i] {
+                    idom[i] = new;
+                    changed = true;
+                }
+            }
+        }
+        Cfg { rpo, rpo_idx, preds, idom }
+    }
+
+    fn intersect(idom: &[usize], mut a: usize, mut b: usize) -> usize {
+        while a != b {
+            while a > b {
+                a = idom[a];
+            }
+            while b > a {
+                b = idom[b];
+            }
+        }
+        a
+    }
+
+    pub fn reachable(&self, b: Block) -> bool {
+        self.rpo_idx[b.index()] != NONE
+    }
+
+    /// True when `a` dominates `b` (reflexive).
+    pub fn dominates(&self, a: Block, b: Block) -> bool {
+        let ai = self.rpo_idx[a.index()];
+        let mut bi = self.rpo_idx[b.index()];
+        if ai == NONE || bi == NONE {
+            return false;
+        }
+        loop {
+            if bi == ai {
+                return true;
+            }
+            if bi < ai || bi == 0 {
+                return false;
+            }
+            bi = self.idom[bi];
+        }
+    }
+
+    fn idom_of(&self, b: Block) -> Option<Block> {
+        let i = self.rpo_idx[b.index()];
+        if i == NONE || i == 0 {
+            None
+        } else {
+            Some(self.rpo[self.idom[i]])
+        }
+    }
+}
+
+pub struct Loop {
+    pub header: Block,
+    pub blocks: HashSet<Block>,
+    pub latches: Vec<Block>,
+}
+
+pub fn find_loops(f: &IrFunction, cfg: &Cfg) -> Vec<Loop> {
+    let mut loops: Vec<Loop> = Vec::new();
+    for &b in &cfg.rpo {
+        for h in f.successors(b) {
+            if cfg.dominates(h, b) {
+                let idx = match loops.iter().position(|l| l.header == h) {
+                    Some(i) => i,
+                    None => {
+                        let mut blocks = HashSet::new();
+                        blocks.insert(h);
+                        loops.push(Loop { header: h, blocks, latches: Vec::new() });
+                        loops.len() - 1
+                    }
+                };
+                let l = &mut loops[idx];
+                if !l.latches.contains(&b) {
+                    l.latches.push(b);
+                }
+                let mut work = vec![b];
+                while let Some(x) = work.pop() {
+                    if l.blocks.insert(x) {
+                        for &p in &cfg.preds[x.index()] {
+                            work.push(p);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    // Innermost (smallest) first.
+    loops.sort_by_key(|l| l.blocks.len());
+    loops
+}
+
+// ----------------------------------------------------------------------------------
+// Liveness-aware use lists
+// ----------------------------------------------------------------------------------
+
+pub struct Uses {
+    live_val: Vec<bool>,
+    live_inst: Vec<bool>,
+    users: Vec<Vec<Inst>>,
+}
+
+impl Uses {
+    fn users(&self, v: Value) -> &[Inst] {
+        self.users.get(v.index()).map(|u| u.as_slice()).unwrap_or(&[])
+    }
+    fn val_live(&self, v: Value) -> bool {
+        self.live_val.get(v.index()).copied().unwrap_or(true)
+    }
+    fn inst_live(&self, i: Inst) -> bool {
+        self.live_inst.get(i.index()).copied().unwrap_or(true)
+    }
+}
+
+/// Calls `g` for each operand of `inst` that is live: ordinary operands always,
+/// block arguments only when the matching block parameter is live.
+fn for_each_live_operand(f: &IrFunction, inst: Inst, live_val: &[bool], mut g: impl FnMut(Value)) {
+    let pass = |f: &IrFunction, target: Block, args: &[Value], g: &mut dyn FnMut(Value)| {
+        let params = f.block_params(target);
+        for (k, a) in args.iter().enumerate() {
+            let live = target == f.entry
+                || params.get(k).map(|p| live_val[p.index()]).unwrap_or(true);
+            if live {
+                g(*a);
+            }
+        }
+    };
+    match f.inst_data(inst) {
+        InstData::Jump { target, args } => pass(f, *target, args, &mut g),
+        InstData::Branch { cond, then_blk, then_args, else_blk, else_args } => {
+            g(*cond);
+            pass(f, *then_blk, then_args, &mut g);
+            pass(f, *else_blk, else_args, &mut g);
+        }
+        other => {
+            let mut d = other.clone();
+            d.for_each_arg_mut(|v| g(*v));
+        }
+    }
+}
+
+pub fn analyze_uses(f: &IrFunction, cfg: &Cfg) -> Uses {
+    let mut live_val = vec![false; f.num_values()];
+    let mut live_inst = vec![false; f.num_insts()];
+    loop {
+        let mut changed = false;
+        for &b in cfg.rpo.iter().rev() {
+            for &inst in f.block_insts(b).iter().rev() {
+                let live = live_inst[inst.index()]
+                    || f.inst_data(inst).has_side_effects()
+                    || f.inst_result(inst).map(|r| live_val[r.index()]).unwrap_or(false);
+                if !live {
+                    continue;
+                }
+                if !live_inst[inst.index()] {
+                    live_inst[inst.index()] = true;
+                    changed = true;
+                }
+                let mut newly = Vec::new();
+                for_each_live_operand(f, inst, &live_val, |v| newly.push(v));
+                for v in newly {
+                    if !live_val[v.index()] {
+                        live_val[v.index()] = true;
+                        changed = true;
+                    }
+                }
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    let mut users = vec![Vec::new(); f.num_values()];
+    for &b in &cfg.rpo {
+        for &inst in f.block_insts(b) {
+            if !live_inst[inst.index()] {
+                continue;
+            }
+            let mut ops = Vec::new();
+            for_each_live_operand(f, inst, &live_val, |v| ops.push(v));
+            for v in ops {
+                if !users[v.index()].contains(&inst) {
+                    users[v.index()].push(inst);
+                }
+            }
+        }
+    }
+    Uses { live_val, live_inst, users }
+}
+
+fn def_blocks(f: &IrFunction, cfg: &Cfg) -> HashMap<Value, Block> {
+    let mut m = HashMap::new();
+    for &b in &cfg.rpo {
+        for &p in f.block_params(b) {
+            m.insert(p, b);
+        }
+        for &i in f.block_insts(b) {
+            if let Some(v) = f.inst_result(i) {
+                m.insert(v, b);
+            }
+        }
+    }
+    m
+}
+
+/// Dead-code elimination that also removes dead block parameters, including
+/// parameters that only feed themselves around a loop.
+pub fn dce(f: &mut IrFunction) -> bool {
+    let cfg = Cfg::new(f);
+    let uses = analyze_uses(f, &cfg);
+    let mut changed = false;
+    let mut keep_map: HashMap<Block, Vec<bool>> = HashMap::new();
+    for &b in &cfg.rpo {
+        if b == f.entry {
+            continue;
+        }
+        let keep: Vec<bool> = f.block_params(b).iter().map(|p| uses.val_live(*p)).collect();
+        if keep.iter().any(|k| !k) {
+            keep_map.insert(b, keep);
+        }
+    }
+    for b in f.blocks().collect::<Vec<_>>() {
+        let reachable = cfg.reachable(b);
+        let old = f.block_insts(b).to_vec();
+        let n = old.len();
+        let new: Vec<Inst> = old.into_iter().filter(|&i| !reachable || uses.inst_live(i)).collect();
+        changed |= new.len() != n;
+        *f.block_insts_mut(b) = new;
+        if let Some(t) = f.terminator(b) {
+            let filter = |target: Block, args: &mut Vec<Value>| {
+                if let Some(keep) = keep_map.get(&target) {
+                    let mut k = 0;
+                    args.retain(|_| {
+                        k += 1;
+                        keep.get(k - 1).copied().unwrap_or(true)
+                    });
+                }
+            };
+            match f.inst_data_mut(t) {
+                InstData::Jump { target, args } => filter(*target, args),
+                InstData::Branch { then_blk, then_args, else_blk, else_args, .. } => {
+                    filter(*then_blk, then_args);
+                    filter(*else_blk, else_args);
+                }
+                _ => {}
+            }
+        }
+    }
+    for (b, keep) in &keep_map {
+        f.retain_block_params(*b, keep);
+        changed = true;
+    }
+    changed
+}
+
+// ----------------------------------------------------------------------------------
+// Verifier
+// ----------------------------------------------------------------------------------
+
+pub fn verify(f: &IrFunction) -> Result<(), String> {
+    let cfg = Cfg::new(f);
+    let mut pos: HashMap<Value, (Block, isize)> = HashMap::new();
+    for &b in &cfg.rpo {
+        for &p in f.block_params(b) {
+            pos.insert(p, (b, -1));
+        }
+        for (k, &i) in f.block_insts(b).iter().enumerate() {
+            if let Some(v) = f.inst_result(i) {
+                pos.insert(v, (b, k as isize));
+            }
+        }
+    }
+    for &b in &cfg.rpo {
+        let insts = f.block_insts(b);
+        if f.terminator(b).is_none() {
+            return Err(format!("{}: bb{} has no terminator", f.name, b.0));
+        }
+        for (k, &i) in insts.iter().enumerate() {
+            let d = f.inst_data(i);
+            if d.is_terminator() && k + 1 != insts.len() {
+                return Err(format!("{}: terminator in the middle of bb{}", f.name, b.0));
+            }
+            let check_args = |t: Block, a: &Vec<Value>| -> Result<(), String> {
+                if f.block_params(t).len() != a.len() {
+                    return Err(format!(
+                        "{}: bb{} passes {} args to bb{} which has {} params",
+                        f.name,
+                        b.0,
+                        a.len(),
+                        t.0,
+                        f.block_params(t).len()
+                    ));
+                }
+                Ok(())
+            };
+            match d {
+                InstData::Jump { target, args } => check_args(*target, args)?,
+                InstData::Branch { then_blk, then_args, else_blk, else_args, .. } => {
+                    check_args(*then_blk, then_args)?;
+                    check_args(*else_blk, else_args)?;
+                }
+                _ => {}
+            }
+            let mut err = None;
+            let mut dd = d.clone();
+            dd.for_each_arg_mut(|v| {
+                match pos.get(v) {
+                    None => err = Some(format!("{}: v{} used in bb{} has no reachable def", f.name, v.0, b.0)),
+                    Some(&(db, dk)) => {
+                        let ok = if db == b { dk < k as isize } else { cfg.dominates(db, b) };
+                        if !ok {
+                            err = Some(format!(
+                                "{}: v{} (def bb{}) does not dominate its use in bb{}",
+                                f.name, v.0, db.0, b.0
+                            ));
+                        }
+                    }
+                }
+            });
+            if let Some(e) = err {
+                return Err(e);
+            }
+        }
+    }
+    Ok(())
+}
+
+// ----------------------------------------------------------------------------------
+// instcombine
+// ----------------------------------------------------------------------------------
+
+enum Action {
+    Keep,
+    Replace(InstData),
+    Alias(Value),
+}
+
+fn mk(f: &mut IrFunction, out: &mut Vec<Inst>, data: InstData, ty: IrType) -> Value {
+    let (i, v) = f.create_inst(data, ty);
+    out.push(i);
+    v.expect("value-producing instruction")
+}
+
+fn all_users_trunc(f: &IrFunction, uses: &Uses, v: Value) -> bool {
+    let u = uses.users(v);
+    !u.is_empty()
+        && u.iter().all(|&i| {
+            matches!(f.inst_data(i), InstData::Cast { op: CastOp::Trunc, arg } if *arg == v)
+                && result_ty(f, i).width() == Width::W8
+        })
+}
+
+fn swap_cond(c: Cond) -> Cond {
+    match c {
+        Cond::Lt => Cond::Gt,
+        Cond::Gt => Cond::Lt,
+        Cond::Le => Cond::Ge,
+        Cond::Ge => Cond::Le,
+        x => x,
+    }
+}
+
+fn simplify(f: &mut IrFunction, inst: Inst, uses: &Uses, out: &mut Vec<Inst>) -> Action {
+    let ty = result_ty(f, inst);
+    match f.inst_data(inst).clone() {
+        InstData::Branch { cond, then_blk, then_args, else_blk, else_args } => {
+            if let Some(c) = cst(f, cond) {
+                return if c != 0 {
+                    Action::Replace(InstData::Jump { target: then_blk, args: then_args })
+                } else {
+                    Action::Replace(InstData::Jump { target: else_blk, args: else_args })
+                };
+            }
+            if then_blk == else_blk && then_args == else_args {
+                return Action::Replace(InstData::Jump { target: then_blk, args: then_args });
+            }
+            // branch on !x  ->  swapped branch on x
+            if let Some(InstData::Unary { op: UnOp::LogicalNot, arg }) = def_data(f, cond) {
+                if f.value_type(*arg) == IrType::Bool {
+                    return Action::Replace(InstData::Branch {
+                        cond: *arg,
+                        then_blk: else_blk,
+                        then_args: else_args,
+                        else_blk: then_blk,
+                        else_args: then_args,
+                    });
+                }
+            }
+            Action::Keep
+        }
+        InstData::Cast { op, arg } => {
+            let aty = f.value_type(arg);
+            if let Some(c) = cst(f, arg) {
+                if is_plain(ty) && (is_plain(aty) || aty == IrType::Bool) {
+                    let v = match op {
+                        CastOp::Trunc => c,
+                        CastOp::Zext => match aty.width() {
+                            Width::W8 => c & 0xFF,
+                            Width::W16 => c & 0xFFFF,
+                        },
+                        CastOp::Sext => match aty.width() {
+                            Width::W8 => c as i8 as i64,
+                            Width::W16 => c as i16 as i64,
+                        },
+                    };
+                    return Action::Replace(InstData::Iconst(wrap(v, ty)));
+                }
+                return Action::Keep;
+            }
+            if op == CastOp::Trunc && is_plain(ty) && ty.width() == Width::W8 {
+                match def_data(f, arg).cloned() {
+                    Some(InstData::Cast { op: CastOp::Zext, arg: a })
+                    | Some(InstData::Cast { op: CastOp::Sext, arg: a }) => {
+                        if f.value_type(a) == ty {
+                            return Action::Alias(a);
+                        }
+                    }
+                    Some(InstData::Binary { op: bop, lhs, rhs }) => {
+                        let narrowable = match bop {
+                            BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::And | BinOp::Or | BinOp::Xor => true,
+                            BinOp::Shl => matches!(cst(f, rhs), Some(k) if (0..8).contains(&k)),
+                            _ => false,
+                        };
+                        if narrowable && is_plain(aty) && all_users_trunc(f, uses, arg) {
+                            let nl = match cst(f, lhs) {
+                                Some(c) => mk(f, out, InstData::Iconst(wrap(c, ty)), ty),
+                                None => mk(f, out, InstData::Cast { op: CastOp::Trunc, arg: lhs }, ty),
+                            };
+                            let nr = match cst(f, rhs) {
+                                Some(c) => mk(f, out, InstData::Iconst(wrap(c, ty)), ty),
+                                None => mk(f, out, InstData::Cast { op: CastOp::Trunc, arg: rhs }, ty),
+                            };
+                            return Action::Replace(InstData::Binary { op: bop, lhs: nl, rhs: nr });
+                        }
+                    }
+                    Some(InstData::Unary { op: uop @ (UnOp::Neg | UnOp::Bnot), arg: a }) => {
+                        if is_plain(aty) && all_users_trunc(f, uses, arg) {
+                            let na = mk(f, out, InstData::Cast { op: CastOp::Trunc, arg: a }, ty);
+                            return Action::Replace(InstData::Unary { op: uop, arg: na });
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            Action::Keep
+        }
+        InstData::Binary { op, lhs, rhs } => {
+            if !is_plain(ty) {
+                return Action::Keep;
+            }
+            let cl = cst(f, lhs);
+            let cr = cst(f, rhs);
+            if cl.is_some() && cr.is_some() {
+                return Action::Keep; // folded by opt
+            }
+            let commutative = matches!(op, BinOp::Add | BinOp::Mul | BinOp::And | BinOp::Or | BinOp::Xor);
+            if commutative && cl.is_some() {
+                return Action::Replace(InstData::Binary { op, lhs: rhs, rhs: lhs });
+            }
+            let unsigned = is_unsigned(ty);
+            let all_ones = wrap(-1, ty);
+            if let Some(c) = cr {
+                let c = wrap(c, ty);
+                match op {
+                    BinOp::Add | BinOp::Sub | BinOp::Or | BinOp::Xor | BinOp::Shl | BinOp::Shr if c == 0 => {
+                        return Action::Alias(lhs)
+                    }
+                    BinOp::Mul | BinOp::Div if c == 1 => return Action::Alias(lhs),
+                    BinOp::And if c == all_ones => return Action::Alias(lhs),
+                    BinOp::Mul | BinOp::And if c == 0 => return Action::Alias(rhs),
+                    BinOp::Sub => {
+                        let k = mk(f, out, InstData::Iconst(wrap(-c, ty)), f.value_type(rhs));
+                        return Action::Replace(InstData::Binary { op: BinOp::Add, lhs, rhs: k });
+                    }
+                    BinOp::Add => {
+                        if let Some(InstData::Binary { op: BinOp::Add, lhs: x, rhs: y }) = def_data(f, lhs).cloned() {
+                            if let Some(c1) = cst(f, y) {
+                                if f.value_type(x).width() == ty.width() {
+                                    let k = mk(f, out, InstData::Iconst(wrap(c + c1, ty)), f.value_type(rhs));
+                                    return Action::Replace(InstData::Binary { op: BinOp::Add, lhs: x, rhs: k });
+                                }
+                            }
+                        }
+                    }
+                    BinOp::Div if unsigned && c > 1 && (c & (c - 1)) == 0 => {
+                        let k = mk(f, out, InstData::Iconst(c.trailing_zeros() as i64), f.value_type(rhs));
+                        return Action::Replace(InstData::Binary { op: BinOp::Shr, lhs, rhs: k });
+                    }
+                    BinOp::Rem if unsigned && c > 0 && (c & (c - 1)) == 0 => {
+                        let k = mk(f, out, InstData::Iconst(c - 1), f.value_type(rhs));
+                        return Action::Replace(InstData::Binary { op: BinOp::And, lhs, rhs: k });
+                    }
+                    BinOp::And if ty.width() == Width::W16 && is_plain_int(ty) && (0..0xFF).contains(&c) => {
+                        // Only the low byte survives: do the AND on 8 bits.
+                        let t = mk(f, out, InstData::Cast { op: CastOp::Trunc, arg: lhs }, IrType::U8);
+                        let k = mk(f, out, InstData::Iconst(c), IrType::U8);
+                        let n = mk(f, out, InstData::Binary { op: BinOp::And, lhs: t, rhs: k }, IrType::U8);
+                        return Action::Replace(InstData::Cast { op: CastOp::Zext, arg: n });
+                    }
+                    _ => {}
+                }
+            }
+            // bitwise op of two zero-extended bytes is the zero-extension of the byte op
+            if matches!(op, BinOp::And | BinOp::Or | BinOp::Xor) && ty.width() == Width::W16 && is_plain_int(ty) {
+                if let (
+                    Some(InstData::Cast { op: CastOp::Zext, arg: a }),
+                    Some(InstData::Cast { op: CastOp::Zext, arg: b }),
+                ) = (def_data(f, lhs).cloned(), def_data(f, rhs).cloned())
+                {
+                    let (ta, tb) = (f.value_type(a), f.value_type(b));
+                    if ta == tb && is_plain_int(ta) && ta.width() == Width::W8 {
+                        let n = mk(f, out, InstData::Binary { op, lhs: a, rhs: b }, ta);
+                        return Action::Replace(InstData::Cast { op: CastOp::Zext, arg: n });
+                    }
+                }
+            }
+            Action::Keep
+        }
+        InstData::Icmp { cond, lhs, rhs } => {
+            let cl = cst(f, lhs);
+            let cr = cst(f, rhs);
+            if cl.is_some() && cr.is_some() {
+                return Action::Keep;
+            }
+            // The left operand's type decides signed vs unsigned comparison, so the
+            // operands may only trade places when both agree on it.
+            if cl.is_some() && f.value_type(lhs) == f.value_type(rhs) {
+                return Action::Replace(InstData::Icmp { cond: swap_cond(cond), lhs: rhs, rhs: lhs });
+            }
+            if cl.is_some() {
+                return Action::Keep;
+            }
+            let oty = f.value_type(lhs);
+            let eq = matches!(cond, Cond::Eq | Cond::Ne);
+            if let Some(InstData::Cast { op: CastOp::Zext, arg: a }) = def_data(f, lhs).cloned() {
+                let ta = f.value_type(a);
+                let narrow_ok = ta.width() == Width::W8
+                    && oty.width() == Width::W16
+                    && is_plain(oty)
+                    && (is_plain_int(ta) || ta == IrType::Bool)
+                    && (is_unsigned(ta) || eq);
+                if narrow_ok {
+                    if let Some(InstData::Cast { op: CastOp::Zext, arg: b }) = def_data(f, rhs).cloned() {
+                        if f.value_type(b) == ta {
+                            return Action::Replace(InstData::Icmp { cond, lhs: a, rhs: b });
+                        }
+                    }
+                    if let Some(c) = cr {
+                        let c = wrap(c, oty);
+                        if (0..=255).contains(&c) {
+                            let k = mk(f, out, InstData::Iconst(wrap(c, ta)), ta);
+                            return Action::Replace(InstData::Icmp { cond, lhs: a, rhs: k });
+                        } else if c > 255 {
+                            let r = matches!(cond, Cond::Lt | Cond::Le | Cond::Ne);
+                            return Action::Replace(InstData::Iconst(r as i64));
+                        }
+                    }
+                }
+            }
+            if let Some(c) = cr {
+                let c = wrap(c, oty);
+                if is_unsigned(oty) && is_plain(oty) {
+                    match (cond, c) {
+                        (Cond::Lt, 0) => return Action::Replace(InstData::Iconst(0)),
+                        (Cond::Ge, 0) => return Action::Replace(InstData::Iconst(1)),
+                        (Cond::Lt, 1) => return Action::Replace(InstData::Icmp { cond: Cond::Eq, lhs, rhs: mk0(f, out, oty) }),
+                        (Cond::Ge, 1) => return Action::Replace(InstData::Icmp { cond: Cond::Ne, lhs, rhs: mk0(f, out, oty) }),
+                        (Cond::Gt, 0) => return Action::Replace(InstData::Icmp { cond: Cond::Ne, lhs, rhs }),
+                        (Cond::Le, 0) => return Action::Replace(InstData::Icmp { cond: Cond::Eq, lhs, rhs }),
+                        _ => {}
+                    }
+                }
+                if oty == IrType::Bool && c == 0 && cond == Cond::Ne {
+                    return Action::Alias(lhs);
+                }
+            }
+            Action::Keep
+        }
+        _ => Action::Keep,
+    }
+}
+
+fn mk0(f: &mut IrFunction, out: &mut Vec<Inst>, ty: IrType) -> Value {
+    mk(f, out, InstData::Iconst(0), ty)
+}
+
+pub fn instcombine(f: &mut IrFunction) -> bool {
+    let cfg = Cfg::new(f);
+    let uses = analyze_uses(f, &cfg);
+    let mut alias: HashMap<Value, Value> = HashMap::new();
+    let mut changed = false;
+    for &b in &cfg.rpo {
+        let old = f.block_insts(b).to_vec();
+        let mut new = Vec::with_capacity(old.len());
+        for i in old {
+            f.inst_data_mut(i).for_each_arg_mut(|v| *v = resolve(&alias, *v));
+            match simplify(f, i, &uses, &mut new) {
+                Action::Keep => new.push(i),
+                Action::Replace(d) => {
+                    *f.inst_data_mut(i) = d;
+                    new.push(i);
+                    changed = true;
+                }
+                Action::Alias(w) => {
+                    // A value may only stand in for another of an interchangeable
+                    // type: signedness decides how later compares/shifts/divides
+                    // of it are selected.
+                    match f.inst_result(i) {
+                        Some(r) if compatible(f.value_type(r), f.value_type(w)) => {
+                            if r != w {
+                                alias.insert(r, w);
+                            }
+                            changed = true;
+                        }
+                        _ => new.push(i),
+                    }
+                }
+            }
+        }
+        *f.block_insts_mut(b) = new;
+    }
+    replace_uses(f, &alias);
+    changed
+}
+
+// ----------------------------------------------------------------------------------
+// GVN
+// ----------------------------------------------------------------------------------
+
+fn gvn_key(f: &IrFunction, i: Inst) -> Option<String> {
+    let ty = result_ty(f, i);
+    let d = f.inst_data(i);
+    match d {
+        InstData::Iconst(_) | InstData::Unary { .. } | InstData::Cast { .. } | InstData::StackAddr(_)
+        | InstData::SymbolAddr(_) | InstData::Icmp { .. } => Some(format!("{:?}|{:?}", d, ty)),
+        InstData::Binary { op, lhs, rhs } => {
+            let commutative = matches!(op, BinOp::Add | BinOp::Mul | BinOp::And | BinOp::Or | BinOp::Xor);
+            let (a, b) = if commutative && rhs.0 < lhs.0 { (*rhs, *lhs) } else { (*lhs, *rhs) };
+            Some(format!("{:?}({},{})|{:?}", op, a.0, b.0, ty))
+        }
+        _ => None,
+    }
+}
+
+pub fn gvn(f: &mut IrFunction) -> bool {
+    let cfg = Cfg::new(f);
+    let mut children: HashMap<Block, Vec<Block>> = HashMap::new();
+    for &b in &cfg.rpo {
+        if let Some(d) = cfg.idom_of(b) {
+            children.entry(d).or_default().push(b);
+        }
+    }
+    let mut alias: HashMap<Value, Value> = HashMap::new();
+    let mut table: HashMap<String, Value> = HashMap::new();
+    let mut changed = false;
+    // (block, entered?) — on exit, undo the keys this block introduced.
+    enum Step {
+        Enter(Block),
+        Exit(Vec<String>),
+    }
+    let mut stack = vec![Step::Enter(f.entry)];
+    while let Some(step) = stack.pop() {
+        match step {
+            Step::Exit(keys) => {
+                for k in keys {
+                    table.remove(&k);
+                }
+            }
+            Step::Enter(b) => {
+                let mut added = Vec::new();
+                let old = f.block_insts(b).to_vec();
+                let mut new = Vec::with_capacity(old.len());
+                for i in old {
+                    f.inst_data_mut(i).for_each_arg_mut(|v| *v = resolve(&alias, *v));
+                    if let (Some(key), Some(r)) = (gvn_key(f, i), f.inst_result(i)) {
+                        if let Some(&w) = table.get(&key) {
+                            alias.insert(r, w);
+                            changed = true;
+                            continue;
+                        }
+                        table.insert(key.clone(), r);
+                        added.push(key);
+                    }
+                    new.push(i);
+                }
+                *f.block_insts_mut(b) = new;
+                stack.push(Step::Exit(added));
+                if let Some(ch) = children.get(&b) {
+                    for &c in ch.iter().rev() {
+                        stack.push(Step::Enter(c));
+                    }
+                }
+            }
+        }
+    }
+    replace_uses(f, &alias);
+    changed
+}
+
+// ----------------------------------------------------------------------------------
+// Loop rotation
+// ----------------------------------------------------------------------------------
+
+#[derive(Clone, Copy, Debug)]
+struct Rot {
+    header: Block,
+    pre: Block,
+    latch: Block,
+    exit_pad: Block,
+}
+
+fn clone_insts(f: &mut IrFunction, src: &[Inst], map: &mut HashMap<Value, Value>, dst: Block) {
+    for &i in src {
+        let mut d = f.inst_data(i).clone();
+        d.for_each_arg_mut(|v| {
+            if let Some(n) = map.get(v) {
+                *v = *n
+            }
+        });
+        let ty = result_ty(f, i);
+        let (ni, nv) = f.create_inst(d, ty);
+        f.block_insts_mut(dst).push(ni);
+        if let (Some(o), Some(n)) = (f.inst_result(i), nv) {
+            map.insert(o, n);
+        }
+    }
+}
+
+fn try_rotate(f: &mut IrFunction, cfg: &Cfg, l: &Loop) -> Option<Rot> {
+    let h = l.header;
+    let insts = f.block_insts(h).to_vec();
+    let (&term, body) = insts.split_last()?;
+    if body.len() > 12 || body.iter().any(|&i| f.inst_data(i).has_side_effects()) {
+        return None;
+    }
+    let (cond, then_blk, then_args, else_blk, else_args) = match f.inst_data(term).clone() {
+        InstData::Branch { cond, then_blk, then_args, else_blk, else_args } => {
+            (cond, then_blk, then_args, else_blk, else_args)
+        }
+        _ => return None,
+    };
+    let then_in = l.blocks.contains(&then_blk);
+    let else_in = l.blocks.contains(&else_blk);
+    if then_in == else_in || then_blk == h || else_blk == h {
+        return None;
+    }
+    let (in_blk, in_args, out_blk, out_args) = if then_in {
+        (then_blk, then_args, else_blk, else_args)
+    } else {
+        (else_blk, else_args, then_blk, then_args)
+    };
+    // Exactly one entry edge and one back edge, both plain jumps.
+    let outside: Vec<Block> = cfg.preds[h.index()].iter().copied().filter(|p| !l.blocks.contains(p)).collect();
+    let inside: Vec<Block> = cfg.preds[h.index()].iter().copied().filter(|p| l.blocks.contains(p)).collect();
+    if outside.len() != 1 || inside.len() != 1 {
+        return None;
+    }
+    let (p, t) = (outside[0], inside[0]);
+    let is_jump_to_h = |f: &IrFunction, b: Block| {
+        matches!(f.terminator(b).map(|i| f.inst_data(i)), Some(InstData::Jump { target, .. }) if *target == h)
+    };
+    if !is_jump_to_h(f, p) || !is_jump_to_h(f, t) {
+        return None;
+    }
+
+    // Values defined by the header, and how each using block must see them.
+    let params = f.block_params(h).to_vec();
+    let mut hvals: HashSet<Value> = params.iter().copied().collect();
+    for &i in body {
+        if let Some(v) = f.inst_result(i) {
+            hvals.insert(v);
+        }
+    }
+    let out_unique = cfg.preds[out_blk.index()].len() == 1;
+    #[derive(Clone, Copy, PartialEq)]
+    enum Kind {
+        Loop,
+        Exit,
+    }
+    let mut kinds: HashMap<Block, Kind> = HashMap::new();
+    for &u in &cfg.rpo {
+        if u == h {
+            continue;
+        }
+        let mut uses_h = false;
+        for &i in f.block_insts(u) {
+            let mut d = f.inst_data(i).clone();
+            d.for_each_arg_mut(|v| uses_h |= hvals.contains(v));
+        }
+        if !uses_h {
+            continue;
+        }
+        if l.blocks.contains(&u) || cfg.dominates(in_blk, u) {
+            kinds.insert(u, Kind::Loop);
+        } else if out_unique && cfg.dominates(out_blk, u) {
+            kinds.insert(u, Kind::Exit);
+        } else {
+            return None;
+        }
+    }
+
+    // New header (in-loop copy of the old header's computations).
+    let nh = f.new_block();
+    let mut map_b: HashMap<Value, Value> = HashMap::new();
+    for &pv in &params {
+        let ty = f.value_type(pv);
+        let np = f.append_block_param(nh, ty);
+        map_b.insert(pv, np);
+    }
+    clone_insts(f, body, &mut map_b, nh);
+    let args: Vec<Value> = in_args.iter().map(|a| *map_b.get(a).unwrap_or(a)).collect();
+    f.append_inst(nh, InstData::Jump { target: in_blk, args }, IrType::Void);
+
+    // Exit pad.
+    let ne = f.new_block();
+    let mut map_e: HashMap<Value, Value> = HashMap::new();
+    for &pv in &params {
+        let ty = f.value_type(pv);
+        let np = f.append_block_param(ne, ty);
+        map_e.insert(pv, np);
+    }
+    clone_insts(f, body, &mut map_e, ne);
+    let args: Vec<Value> = out_args.iter().map(|a| *map_e.get(a).unwrap_or(a)).collect();
+    f.append_inst(ne, InstData::Jump { target: out_blk, args }, IrType::Void);
+
+    // Each predecessor evaluates the test itself.
+    for &q in &[p, t] {
+        let jt = f.block_insts_mut(q).pop().unwrap();
+        let qa = match f.inst_data(jt) {
+            InstData::Jump { args, .. } => args.clone(),
+            _ => unreachable!(),
+        };
+        let mut map_q: HashMap<Value, Value> = HashMap::new();
+        for (k, &pv) in params.iter().enumerate() {
+            map_q.insert(pv, qa[k]);
+        }
+        clone_insts(f, body, &mut map_q, q);
+        let c = *map_q.get(&cond).unwrap_or(&cond);
+        let br = if then_in {
+            InstData::Branch { cond: c, then_blk: nh, then_args: qa.clone(), else_blk: ne, else_args: qa.clone() }
+        } else {
+            InstData::Branch { cond: c, then_blk: ne, then_args: qa.clone(), else_blk: nh, else_args: qa.clone() }
+        };
+        f.append_inst(q, br, IrType::Void);
+    }
+
+    // Rewrite the remaining uses of header values.
+    for (&u, &k) in &kinds {
+        let map = if k == Kind::Loop { &map_b } else { &map_e };
+        for i in f.block_insts(u).to_vec() {
+            f.inst_data_mut(i).for_each_arg_mut(|v| {
+                if let Some(n) = map.get(v) {
+                    *v = *n
+                }
+            });
+        }
+    }
+    Some(Rot { header: nh, pre: p, latch: t, exit_pad: ne })
+}
+
+fn rotate_loops(f: &mut IrFunction) -> Vec<Rot> {
+    let mut done: HashSet<Block> = HashSet::new();
+    let mut out = Vec::new();
+    loop {
+        let cfg = Cfg::new(f);
+        let loops = find_loops(f, &cfg);
+        let mut did = false;
+        for l in &loops {
+            if !done.insert(l.header) {
+                continue;
+            }
+            if let Some(r) = try_rotate(f, &cfg, l) {
+                done.insert(r.header);
+                out.push(r);
+                did = true;
+                break;
+            }
+        }
+        if !did {
+            break;
+        }
+    }
+    out
+}
+
+// ----------------------------------------------------------------------------------
+// Induction variables: strength reduction, down-counters, counter narrowing
+// ----------------------------------------------------------------------------------
+
+#[derive(Clone, Copy)]
+struct Aff {
+    iv: usize,
+    base: Option<Value>,
+    /// A second loop-invariant addend (e.g. `p + 6*i + j`).
+    base2: Option<Value>,
+    k: i64,
+    c: i64,
+}
+
+struct Iv {
+    idx: usize,
+    p: Value,
+    step: i64,
+    /// An unsigned 8-bit up-counter kept below a loop-invariant bound by both
+    /// the guard and the latch test: its zero extension never wraps.
+    nowrap: bool,
+}
+
+fn affine(
+    f: &IrFunction,
+    v: Value,
+    ivs: &[Iv],
+    in_loop: &dyn Fn(Value) -> bool,
+    depth: u32,
+) -> Option<Aff> {
+    if let Some(i) = ivs.iter().position(|iv| iv.p == v) {
+        return Some(Aff { iv: i, base: None, base2: None, k: 1, c: 0 });
+    }
+    if depth > 8 || !in_loop(v) || !is_plain(f.value_type(v)) {
+        return None;
+    }
+    let wide = f.value_type(v).width() == Width::W16;
+    match def_data(f, v)? {
+        // The low byte of an affine 16-bit value is affine modulo 256.
+        InstData::Cast { op: CastOp::Trunc, arg } if !wide => {
+            let a = affine(f, *arg, ivs, in_loop, depth + 1)?;
+            if a.base.is_some() {
+                return None;
+            }
+            Some(a)
+        }
+        InstData::Cast { op: CastOp::Zext, arg } if wide => {
+            let i = ivs.iter().position(|iv| iv.p == *arg && iv.nowrap)?;
+            Some(Aff { iv: i, base: None, base2: None, k: 1, c: 0 })
+        }
+        InstData::Binary { op: BinOp::Add, lhs, rhs } => {
+            let (x, y) = (*lhs, *rhs);
+            if let Some(c) = cst(f, y) {
+                let mut a = affine(f, x, ivs, in_loop, depth + 1)?;
+                a.c += c as i16 as i64;
+                return Some(a);
+            }
+            if let Some(c) = cst(f, x) {
+                let mut a = affine(f, y, ivs, in_loop, depth + 1)?;
+                a.c += c as i16 as i64;
+                return Some(a);
+            }
+            if !wide {
+                return None;
+            }
+            let add_base = |mut a: Aff, b: Value| -> Option<Aff> {
+                if in_loop(b) || !is_w16(f.value_type(b)) {
+                    return None;
+                }
+                if a.base.is_none() {
+                    a.base = Some(b);
+                } else if a.base2.is_none() {
+                    let a0 = a.base.unwrap();
+                    // canonical order so groups match regardless of association
+                    if b.index() < a0.index() {
+                        a.base = Some(b);
+                        a.base2 = Some(a0);
+                    } else {
+                        a.base2 = Some(b);
+                    }
+                } else {
+                    return None;
+                }
+                Some(a)
+            };
+            if let Some(a) = affine(f, x, ivs, in_loop, depth + 1) {
+                return add_base(a, y);
+            }
+            if let Some(a) = affine(f, y, ivs, in_loop, depth + 1) {
+                return add_base(a, x);
+            }
+            None
+        }
+        InstData::Binary { op: BinOp::Sub, lhs, rhs } => {
+            let c = cst(f, *rhs)?;
+            let mut a = affine(f, *lhs, ivs, in_loop, depth + 1)?;
+            a.c -= c as i16 as i64;
+            Some(a)
+        }
+        InstData::Binary { op: BinOp::Mul, lhs, rhs } => {
+            let (x, m) = match (cst(f, *lhs), cst(f, *rhs)) {
+                (None, Some(m)) => (*lhs, m),
+                (Some(m), None) => (*rhs, m),
+                _ => return None,
+            };
+            let mut a = affine(f, x, ivs, in_loop, depth + 1)?;
+            if a.base.is_some() {
+                return None;
+            }
+            a.k = (a.k * m) as i16 as i64;
+            a.c = (a.c * m) as i16 as i64;
+            Some(a)
+        }
+        InstData::Binary { op: BinOp::Shl, lhs, rhs } => {
+            let s = cst(f, *rhs)?;
+            if !(0..16).contains(&s) {
+                return None;
+            }
+            let mut a = affine(f, *lhs, ivs, in_loop, depth + 1)?;
+            if a.base.is_some() {
+                return None;
+            }
+            a.k = (a.k << s) as i16 as i64;
+            a.c = (a.c << s) as i16 as i64;
+            Some(a)
+        }
+        _ => None,
+    }
+}
+
+fn then_target(f: &IrFunction, b: Block) -> Option<(Value, Block, Block)> {
+    match f.inst_data(f.terminator(b)?) {
+        InstData::Branch { cond, then_blk, else_blk, .. } => Some((*cond, *then_blk, *else_blk)),
+        _ => None,
+    }
+}
+
+fn optimize_ivs(f: &mut IrFunction, r: &Rot) {
+    let cfg = Cfg::new(f);
+    if !cfg.reachable(r.header) || !cfg.reachable(r.pre) || !cfg.reachable(r.latch) {
+        return;
+    }
+    let loops = find_loops(f, &cfg);
+    let Some(l) = loops.iter().find(|l| l.header == r.header) else { return };
+    if l.latches != vec![r.latch] {
+        return;
+    }
+    // Both the guard (in `pre`) and the latch must still be the rotated branches.
+    let Some((_, pt, pe)) = then_target(f, r.pre) else { return };
+    let Some((tcond, tt, te)) = then_target(f, r.latch) else { return };
+    if pt != r.header || pe != r.exit_pad || tt != r.header || te != r.exit_pad {
+        return;
+    }
+    // Symbolic addresses are loop invariant wherever they were first mentioned.
+    for &b in &cfg.rpo {
+        if !l.blocks.contains(&b) {
+            continue;
+        }
+        let (addrs, rest): (Vec<Inst>, Vec<Inst>) = f
+            .block_insts(b)
+            .iter()
+            .copied()
+            .partition(|&i| matches!(f.inst_data(i), InstData::StackAddr(_) | InstData::SymbolAddr(_)));
+        if !addrs.is_empty() {
+            *f.block_insts_mut(b) = rest;
+            let list = f.block_insts_mut(r.pre);
+            for (k, i) in addrs.into_iter().enumerate() {
+                list.insert(k, i);
+            }
+        }
+    }
+    let defb = def_blocks(f, &cfg);
+    let blocks = &l.blocks;
+    let in_loop = |v: Value| defb.get(&v).map(|b| blocks.contains(b)).unwrap_or(false);
+
+    let params = f.block_params(r.header).to_vec();
+    let t_args = args_to(f, r.latch, r.header).unwrap();
+    let p_args = args_to(f, r.pre, r.header).unwrap();
+    let mut ivs: Vec<Iv> = Vec::new();
+    for (k, &p) in params.iter().enumerate() {
+        if !is_plain(f.value_type(p)) {
+            continue;
+        }
+        if let Some(InstData::Binary { op: BinOp::Add, lhs, rhs }) = def_data(f, t_args[k]) {
+            let step = if *lhs == p { cst(f, *rhs) } else if *rhs == p { cst(f, *lhs) } else { None };
+            if let Some(s) = step {
+                let bounded = |c: Value, x: Value| -> Option<Value> {
+                    match def_data(f, c)? {
+                        InstData::Icmp { cond: Cond::Lt, lhs, rhs } if *lhs == x && (!in_loop(*rhs) || cst(f, *rhs).is_some()) => Some(*rhs),
+                        _ => None,
+                    }
+                };
+                let gcond = then_target(f, r.pre).map(|t| t.0);
+                let nowrap = s == 1
+                    && f.value_type(p) == IrType::U8
+                    && match (bounded(tcond, t_args[k]), gcond.and_then(|g| bounded(g, p_args[k]))) {
+                        (Some(b1), Some(b2)) => b1 == b2 || (cst(f, b1).is_some() && cst(f, b1) == cst(f, b2)),
+                        _ => false,
+                    };
+                if std::env::var("IK8B_DEBUG_IV").is_ok() {
+                    eprintln!("iv {:?} {:?} step {} nowrap {} tcond {:?} gcond {:?} targ {:?} parg {:?}", p, f.value_type(p), s, nowrap, def_data(f, tcond), gcond.and_then(|g| def_data(f, g)), t_args[k], p_args[k]);
+                }
+                ivs.push(Iv { idx: k, p, step: s as i16 as i64, nowrap });
+            }
+        }
+    }
+    if ivs.is_empty() {
+        return;
+    }
+
+    // ---- strength reduction ----
+    let uses = analyze_uses(f, &cfg);
+    struct Cand {
+        inst: Inst,
+        v: Value,
+        a: Aff,
+    }
+    let mut cands: Vec<Cand> = Vec::new();
+    for &b in &cfg.rpo {
+        if !blocks.contains(&b) {
+            continue;
+        }
+        for &i in f.block_insts(b) {
+            if !uses.inst_live(i) || !matches!(f.inst_data(i), InstData::Binary { .. }) {
+                continue;
+            }
+            let Some(v) = f.inst_result(i) else { continue };
+            if !is_plain(f.value_type(v)) {
+                continue;
+            }
+            if let Some(a) = affine(f, v, &ivs, &in_loop, 0) {
+                if a.k != 0 {
+                    cands.push(Cand { inst: i, v, a });
+                }
+            }
+        }
+    }
+    let cand_insts: HashSet<Inst> = cands.iter().map(|c| c.inst).collect();
+    cands.retain(|c| uses.users(c.v).iter().any(|u| !cand_insts.contains(u)));
+
+    // Normalize coefficients to the ring of the candidate's width.
+    for c in cands.iter_mut() {
+        let wt = if f.value_type(c.v).width() == Width::W16 { IrType::U16 } else { IrType::U8 };
+        c.a.k = wrap(c.a.k, wt);
+        if wt == IrType::U8 {
+            c.a.c = wrap(c.a.c, wt);
+        }
+    }
+    cands.retain(|c| c.a.k != 0 && (c.a.base.is_some() || c.a.k != 1));
+    let mut groups: Vec<(usize, (Option<Value>, Option<Value>), i64, bool, Vec<usize>)> = Vec::new();
+    for (ci, c) in cands.iter().enumerate() {
+        let w = f.value_type(c.v).width() == Width::W16;
+        let bk = (c.a.base, c.a.base2);
+        match groups.iter_mut().find(|g| g.0 == c.a.iv && g.1 == bk && g.2 == c.a.k && g.3 == w) {
+            Some(g) => g.4.push(ci),
+            None => groups.push((c.a.iv, bk, c.a.k, w, vec![ci])),
+        }
+    }
+    groups.truncate(4);
+    let mut alias: HashMap<Value, Value> = HashMap::new();
+    for (ivi, base, k, wide, members) in &groups {
+        let iv = &ivs[*ivi];
+        let wt = if *wide { IrType::U16 } else { IrType::U8 };
+        let cmin = members.iter().map(|&m| cands[m].a.c).min().unwrap();
+        let qty = members
+            .iter()
+            .map(|&m| &cands[m])
+            .find(|c| c.a.c == cmin)
+            .map(|c| f.value_type(c.v))
+            .unwrap();
+        // initial value, computed in the preheader
+        let mut tv = p_args[iv.idx];
+        let iv_wide = f.value_type(iv.p).width() == Width::W16;
+        if iv_wide != *wide {
+            if *wide {
+                if !iv.nowrap {
+                    continue; // an 8-bit counter cannot drive a 16-bit value (it may wrap)
+                }
+                tv = emit_before_term(f, r.pre, InstData::Cast { op: CastOp::Zext, arg: tv }, wt);
+            } else {
+                tv = emit_before_term(f, r.pre, InstData::Cast { op: CastOp::Trunc, arg: tv }, wt);
+            }
+        }
+        if *k != 1 {
+            let kc = emit_before_term(f, r.pre, InstData::Iconst(wrap(*k, wt)), wt);
+            tv = emit_before_term(f, r.pre, InstData::Binary { op: BinOp::Mul, lhs: tv, rhs: kc }, wt);
+        }
+        for bv in [base.0, base.1].into_iter().flatten() {
+            tv = emit_before_term(f, r.pre, InstData::Binary { op: BinOp::Add, lhs: bv, rhs: tv }, qty);
+        }
+        if cmin != 0 {
+            let cc = emit_before_term(f, r.pre, InstData::Iconst(wrap(cmin, wt)), wt);
+            tv = emit_before_term(f, r.pre, InstData::Binary { op: BinOp::Add, lhs: tv, rhs: cc }, qty);
+        }
+        let q = f.append_block_param(r.header, qty);
+        with_args_to(f, r.pre, r.header, |a| a.push(tv));
+        let sc = emit_before_term(f, r.latch, InstData::Iconst(wrap(k * iv.step, wt)), wt);
+        let qn = emit_before_term(f, r.latch, InstData::Binary { op: BinOp::Add, lhs: q, rhs: sc }, qty);
+        with_args_to(f, r.latch, r.header, |a| a.push(qn));
+        for &m in members {
+            let c = &cands[m];
+            let delta = c.a.c - cmin;
+            if delta == 0 && compatible(f.value_type(c.v), qty) {
+                alias.insert(c.v, q);
+            } else {
+                let b = defb[&c.v];
+                let (ki, kv) = f.create_inst(InstData::Iconst(wrap(delta, wt)), wt);
+                let list = f.block_insts_mut(b);
+                let pos = list.iter().position(|&x| x == c.inst).unwrap();
+                list.insert(pos, ki);
+                *f.inst_data_mut(c.inst) = InstData::Binary { op: BinOp::Add, lhs: q, rhs: kv.unwrap() };
+            }
+        }
+    }
+    replace_uses(f, &alias);
+
+    // ---- the loop counter itself ----
+    // Shape after rotation:  pre:   branch (init < N), header(init..), exit
+    //                        latch: n = p + 1; branch (n < N), header(n..), exit
+    let Some(InstData::Icmp { cond: Cond::Lt, lhs: n, rhs: bound }) = def_data(f, tcond).cloned() else { return };
+    let Some(iv) = ivs.iter().find(|iv| t_args[iv.idx] == n && iv.step == 1) else { return };
+    let pty = f.value_type(iv.p);
+    if !is_unsigned(pty) || !is_plain_int(pty) {
+        return;
+    }
+    let init = p_args[iv.idx];
+    let (pcond, _, _) = then_target(f, r.pre).unwrap();
+    let guard_ok = match def_data(f, pcond) {
+        Some(InstData::Icmp { cond: Cond::Lt, lhs, rhs }) => {
+            *lhs == init && (*rhs == bound || (cst(f, *rhs).is_some() && cst(f, *rhs) == cst(f, bound)))
+        }
+        _ => false,
+    };
+    if !guard_ok {
+        return;
+    }
+    let bound_c = cst(f, bound).map(|c| wrap(c, pty));
+    let init_c = cst(f, init).map(|c| wrap(c, pty));
+    let bound_zext = match def_data(f, bound) {
+        Some(InstData::Cast { op: CastOp::Zext, arg }) if f.value_type(*arg) == IrType::U8 => Some(*arg),
+        _ => None,
+    };
+    if in_loop(bound) && bound_c.is_none() {
+        return;
+    }
+
+    let cfg = Cfg::new(f);
+    let uses = analyze_uses(f, &cfg);
+    let n_inst = def_inst(f, n).unwrap();
+    let term = f.terminator(r.latch).unwrap();
+    let cond_inst = def_inst(f, tcond).unwrap();
+    // `n` may feed the terminator only as the back-edge argument of `p`.
+    let n_term_ok = {
+        let mut cnt = 0;
+        for_each_live_operand(f, term, &uses.live_val, |v| {
+            if v == n {
+                cnt += 1
+            }
+        });
+        cnt <= 1 && !uses.val_live(f.block_params(r.exit_pad)[iv.idx])
+    };
+    let counter_only = uses.users(iv.p).iter().all(|&u| u == n_inst)
+        && uses.users(n).iter().all(|&u| u == cond_inst || u == term)
+        && n_term_ok;
+
+    if counter_only {
+        // Down-counter: trip count = N - init (>= 1 thanks to the guard).
+        let (cty, c0) = match (bound_c, init_c, bound_zext) {
+            (Some(b), Some(i), _) if b > i && b - i <= 256 => {
+                let v = emit_before_term(f, r.pre, InstData::Iconst((b - i) & 0xFF), IrType::U8);
+                (IrType::U8, v)
+            }
+            (_, Some(i), Some(x)) if (0..=255).contains(&i) => {
+                if i == 0 {
+                    (IrType::U8, x)
+                } else {
+                    let k = emit_before_term(f, r.pre, InstData::Iconst(i), IrType::U8);
+                    let v = emit_before_term(f, r.pre, InstData::Binary { op: BinOp::Sub, lhs: x, rhs: k }, IrType::U8);
+                    (IrType::U8, v)
+                }
+            }
+            _ => {
+                if init_c == Some(0) {
+                    (pty, bound)
+                } else {
+                    let v = emit_before_term(f, r.pre, InstData::Binary { op: BinOp::Sub, lhs: bound, rhs: init }, pty);
+                    (pty, v)
+                }
+            }
+        };
+        let cnt = f.append_block_param(r.header, cty);
+        with_args_to(f, r.pre, r.header, |a| a.push(c0));
+        let m1 = emit_before_term(f, r.latch, InstData::Iconst(wrap(-1, cty)), cty);
+        let cn = emit_before_term(f, r.latch, InstData::Binary { op: BinOp::Add, lhs: cnt, rhs: m1 }, cty);
+        let z = emit_before_term(f, r.latch, InstData::Iconst(0), cty);
+        let nc = emit_before_term(f, r.latch, InstData::Icmp { cond: Cond::Ne, lhs: cn, rhs: z }, IrType::Bool);
+        with_args_to(f, r.latch, r.header, |a| a.push(cn));
+        if let InstData::Branch { cond, .. } = f.inst_data_mut(term) {
+            *cond = nc;
+        }
+        return;
+    }
+
+    // Otherwise keep the up-counter, but in one byte when its range allows.
+    let Some(i0) = init_c else { return };
+    let n8_bound = match (bound_c, bound_zext) {
+        (Some(b), _) if b <= 255 => Some(None),
+        (None, Some(x)) => Some(Some(x)),
+        _ => None,
+    };
+    let Some(nb) = n8_bound else { return };
+    if !(0..255).contains(&i0) {
+        return;
+    }
+    let p8 = f.append_block_param(r.header, IrType::U8);
+    let i8v = emit_before_term(f, r.pre, InstData::Iconst(i0), IrType::U8);
+    with_args_to(f, r.pre, r.header, |a| a.push(i8v));
+    let one = emit_before_term(f, r.latch, InstData::Iconst(1), IrType::U8);
+    let n8 = emit_before_term(f, r.latch, InstData::Binary { op: BinOp::Add, lhs: p8, rhs: one }, IrType::U8);
+    let b8 = match nb {
+        Some(x) => x,
+        None => emit_before_term(f, r.latch, InstData::Iconst(bound_c.unwrap()), IrType::U8),
+    };
+    let nc = emit_before_term(f, r.latch, InstData::Icmp { cond: Cond::Lt, lhs: n8, rhs: b8 }, IrType::Bool);
+    with_args_to(f, r.latch, r.header, |a| a.push(n8));
+    if let InstData::Branch { cond, .. } = f.inst_data_mut(term) {
+        *cond = nc;
+    }
+    let z = emit_at_start(f, r.header, InstData::Cast { op: CastOp::Zext, arg: p8 }, pty);
+    let mut alias = HashMap::new();
+    alias.insert(iv.p, z);
+    replace_uses(f, &alias);
+}
+
+// ----------------------------------------------------------------------------------
+// Demanded-bits narrowing of block parameters
+// ----------------------------------------------------------------------------------
+
+pub fn narrow_phis(f: &mut IrFunction) -> bool {
+    let cfg = Cfg::new(f);
+    let uses = analyze_uses(f, &cfg);
+    let low_op = |f: &IrFunction, d: &InstData| -> bool {
+        match d {
+            InstData::Binary { op, rhs, .. } => match op {
+                BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::And | BinOp::Or | BinOp::Xor => true,
+                BinOp::Shl => matches!(cst(f, *rhs), Some(k) if (0..8).contains(&k)),
+                _ => false,
+            },
+            _ => false,
+        }
+    };
+    let mut low: HashSet<Value> = HashSet::new();
+    for &b in &cfg.rpo {
+        if b != f.entry {
+            for &p in f.block_params(b) {
+                if is_plain_int(f.value_type(p)) && f.value_type(p).width() == Width::W16 && uses.val_live(p) {
+                    low.insert(p);
+                }
+            }
+        }
+        for &i in f.block_insts(b) {
+            if let Some(v) = f.inst_result(i) {
+                let ty = f.value_type(v);
+                if is_plain_int(ty) && ty.width() == Width::W16 && uses.val_live(v) && low_op(f, f.inst_data(i)) {
+                    low.insert(v);
+                }
+            }
+        }
+    }
+    loop {
+        let mut drop = Vec::new();
+        for &v in &low {
+            let us = uses.users(v);
+            let ok = !us.is_empty()
+                && us.iter().all(|&u| match f.inst_data(u) {
+                    InstData::Cast { op: CastOp::Trunc, .. } => result_ty(f, u).width() == Width::W8,
+                    InstData::Binary { op, lhs, rhs } => {
+                        let r = f.inst_result(u).unwrap();
+                        if !low.contains(&r) {
+                            false
+                        } else if *op == BinOp::Shl {
+                            *lhs == v && *rhs != v
+                        } else {
+                            true
+                        }
+                    }
+                    InstData::Jump { target, args } => args
+                        .iter()
+                        .zip(f.block_params(*target))
+                        .all(|(a, p)| *a != v || !uses.val_live(*p) || low.contains(p)),
+                    InstData::Branch { cond, then_blk, then_args, else_blk, else_args } => {
+                        *cond != v
+                            && then_args
+                                .iter()
+                                .zip(f.block_params(*then_blk))
+                                .all(|(a, p)| *a != v || !uses.val_live(*p) || low.contains(p))
+                            && else_args
+                                .iter()
+                                .zip(f.block_params(*else_blk))
+                                .all(|(a, p)| *a != v || !uses.val_live(*p) || low.contains(p))
+                    }
+                    _ => false,
+                });
+            if !ok {
+                drop.push(v);
+            }
+        }
+        if drop.is_empty() {
+            break;
+        }
+        for v in drop {
+            low.remove(&v);
+        }
+    }
+    let mut alias: HashMap<Value, Value> = HashMap::new();
+    let mut changed = false;
+    for &b in &cfg.rpo.clone() {
+        if b == f.entry {
+            continue;
+        }
+        let params = f.block_params(b).to_vec();
+        for (k, &q) in params.iter().enumerate() {
+            if !low.contains(&q) {
+                continue;
+            }
+            let q8 = f.append_block_param(b, IrType::U8);
+            for &pred in &cfg.preds[b.index()] {
+                let a = args_to(f, pred, b).unwrap()[k];
+                let t = emit_before_term(f, pred, InstData::Cast { op: CastOp::Trunc, arg: a }, IrType::U8);
+                with_args_to(f, pred, b, |args| args.push(t));
+            }
+            let z = emit_at_start(f, b, InstData::Cast { op: CastOp::Zext, arg: q8 }, f.value_type(q));
+            alias.insert(q, z);
+            changed = true;
+        }
+    }
+    replace_uses(f, &alias);
+    changed
+}
+
+// ----------------------------------------------------------------------------------
+// LICM
+// ----------------------------------------------------------------------------------
+
+/// Values the instruction selector folds into immediates/addresses for free.
+fn is_address_const(f: &IrFunction, v: Value, depth: u32) -> bool {
+    match def_data(f, v) {
+        Some(InstData::Iconst(_)) | Some(InstData::StackAddr(_)) | Some(InstData::SymbolAddr(_)) => true,
+        Some(InstData::Binary { op: BinOp::Add | BinOp::Sub, lhs, rhs }) if depth < 4 => {
+            is_address_const(f, *lhs, depth + 1) && is_address_const(f, *rhs, depth + 1)
+        }
+        _ => false,
+    }
+}
+
+pub fn licm(f: &mut IrFunction) -> bool {
+    let mut changed = false;
+    let cfg = Cfg::new(f);
+    let loops = find_loops(f, &cfg);
+    for l in &loops {
+        let outside: Vec<Block> =
+            cfg.preds[l.header.index()].iter().copied().filter(|p| !l.blocks.contains(p)).collect();
+        if outside.len() != 1 {
+            continue;
+        }
+        let pre = outside[0];
+        let mut defined_in: HashSet<Value> = HashSet::new();
+        for &b in &l.blocks {
+            for &p in f.block_params(b) {
+                defined_in.insert(p);
+            }
+            for &i in f.block_insts(b) {
+                if let Some(v) = f.inst_result(i) {
+                    defined_in.insert(v);
+                }
+            }
+        }
+        for &b in &cfg.rpo {
+            if !l.blocks.contains(&b) {
+                continue;
+            }
+            let old = f.block_insts(b).to_vec();
+            let mut keep = Vec::with_capacity(old.len());
+            for i in old {
+                let hoistable = match f.inst_data(i) {
+                    InstData::Unary { .. } => true,
+                    InstData::Binary { lhs, rhs, .. } => {
+                        !(is_address_const(f, *lhs, 0) && is_address_const(f, *rhs, 0))
+                    }
+                    _ => false,
+                };
+                let mut invariant = hoistable;
+                if invariant {
+                    let mut d = f.inst_data(i).clone();
+                    d.for_each_arg_mut(|v| invariant &= !defined_in.contains(v));
+                }
+                if invariant {
+                    // operands that are constants defined inside the loop travel along
+                    let list = f.block_insts_mut(pre);
+                    let pos = list.len() - 1;
+                    list.insert(pos, i);
+                    if let Some(v) = f.inst_result(i) {
+                        defined_in.remove(&v);
+                    }
+                    changed = true;
+                } else {
+                    keep.push(i);
+                }
+            }
+            *f.block_insts_mut(b) = keep;
+        }
+    }
+    changed
+}
+
+/// Late pass (no GVN afterwards): when a loop-carried pointer `q` is advanced by
+/// `n = q + c` early in the body and `n` is also used as a memory address, give the
+/// back edge its own copy of the increment at the end of the latch. The address uses
+/// fold into `q + c` displacement addressing and `q`/`n'` share one register.
+fn sink_iv_increments(f: &mut IrFunction) -> bool {
+    let cfg = Cfg::new(f);
+    let uses = analyze_uses(f, &cfg);
+    let loops = find_loops(f, &cfg);
+    let mut changed = false;
+    for l in &loops {
+        if l.latches.len() != 1 {
+            continue;
+        }
+        let latch = l.latches[0];
+        let Some(args) = args_to(f, latch, l.header) else { continue };
+        let term = f.terminator(latch).unwrap();
+        let params = f.block_params(l.header).to_vec();
+        for (k, &q) in params.iter().enumerate() {
+            let n = args[k];
+            let Some(InstData::Binary { op: BinOp::Add, lhs, rhs }) = def_data(f, n).cloned() else { continue };
+            if lhs != q || !is_w16(f.value_type(q)) {
+                continue;
+            }
+            let Some(c) = cst(f, rhs) else { continue };
+            if !(1..=63).contains(&c) {
+                continue;
+            }
+            let others: Vec<Inst> = uses.users(n).iter().copied().filter(|&u| u != term).collect();
+            if others.is_empty() {
+                continue;
+            }
+            let all_mem = others.iter().all(|&u| match f.inst_data(u) {
+                InstData::Load { addr, .. } => *addr == n,
+                InstData::Store { addr, val, .. } => *addr == n && *val != n,
+                _ => false,
+            });
+            // `n` must reach the terminator only as this one back-edge argument.
+            let mut cnt = 0;
+            for_each_live_operand(f, term, &uses.live_val, |v| {
+                if v == n {
+                    cnt += 1
+                }
+            });
+            if !all_mem || cnt != 1 {
+                continue;
+            }
+            let ty = f.value_type(n);
+            // Place the increment ahead of the exit test's own computation so the
+            // decrement-and-branch pair stays adjacent.
+            let (ni, nv) = f.create_inst(InstData::Binary { op: BinOp::Add, lhs: q, rhs }, ty);
+            let n2 = nv.unwrap();
+            let mut chain: HashSet<Inst> = HashSet::new();
+            if let InstData::Branch { cond, .. } = f.inst_data(term) {
+                if let Some(ci) = def_inst(f, *cond) {
+                    chain.insert(ci);
+                    let mut d = f.inst_data(ci).clone();
+                    d.for_each_arg_mut(|v| {
+                        if let Some(oi) = def_inst(f, *v) {
+                            chain.insert(oi);
+                        }
+                    });
+                }
+            }
+            let list = f.block_insts_mut(latch);
+            let mut pos = list.len() - 1;
+            while pos > 0 && chain.contains(&list[pos - 1]) {
+                pos -= 1;
+            }
+            list.insert(pos, ni);
+            let header = l.header;
+            with_args_to(f, latch, header, |a| {
+                if a.len() > k && a[k] == n {
+                    a[k] = n2
+                }
+            });
+            changed = true;
+        }
+    }
+    changed
+}
+
+/// Late pass: constants that the target can only use from a register (XOR masks,
+/// multiplier operands, stored values, wide compare operands) are loaded once,
+/// ahead of the outermost enclosing loop, instead of on every iteration.
+fn hoist_consts(f: &mut IrFunction) -> bool {
+    let cfg = Cfg::new(f);
+    let uses = analyze_uses(f, &cfg);
+    let mut loops = find_loops(f, &cfg);
+    loops.sort_by_key(|l| std::cmp::Reverse(l.blocks.len()));
+    let mut changed = false;
+    let mut moved: HashSet<Inst> = HashSet::new();
+    for l in &loops {
+        let outside: Vec<Block> =
+            cfg.preds[l.header.index()].iter().copied().filter(|p| !l.blocks.contains(p)).collect();
+        if outside.len() != 1 {
+            continue;
+        }
+        let pre = outside[0];
+        for &b in &cfg.rpo {
+            if !l.blocks.contains(&b) {
+                continue;
+            }
+            let old = f.block_insts(b).to_vec();
+            let mut keep = Vec::with_capacity(old.len());
+            for i in old {
+                let mut hoist = false;
+                if let (InstData::Iconst(c), Some(v)) = (f.inst_data(i), f.inst_result(i)) {
+                    let c = *c;
+                    let wide = f.value_type(v).width() == Width::W16;
+                    hoist = !moved.contains(&i)
+                        && uses.users(v).iter().any(|&u| match f.inst_data(u) {
+                            InstData::Binary { op: BinOp::Xor, .. } => {
+                                let lo = c & 0xFF;
+                                let hi = (c >> 8) & 0xFF;
+                                (lo != 0 && lo != 0xFF) || (wide && hi != 0 && hi != 0xFF)
+                            }
+                            InstData::Binary { op: BinOp::Mul, .. } => c > 0 && (c & (c - 1)) != 0,
+                            InstData::Store { val, .. } | InstData::StoreSlot { val, .. } | InstData::HwWrite { val, .. } => {
+                                *val == v && (c & 0xFF != 0 || (wide && (c >> 8) & 0xFF != 0))
+                            }
+                            InstData::Icmp { .. } => wide && (c >> 8) & 0xFF != 0,
+                            _ => false,
+                        });
+                }
+                if hoist {
+                    let list = f.block_insts_mut(pre);
+                    let pos = list.len() - 1;
+                    list.insert(pos, i);
+                    moved.insert(i);
+                    changed = true;
+                } else {
+                    keep.push(i);
+                }
+            }
+            *f.block_insts_mut(b) = keep;
+        }
+    }
+    changed
+}
+
+// ----------------------------------------------------------------------------------
+// Driver
+// ----------------------------------------------------------------------------------
+
+fn cleanup(mut f: IrFunction) -> IrFunction {
+    for _ in 0..12 {
+        let a = instcombine(&mut f);
+        let b = gvn(&mut f);
+        let c = dce(&mut f);
+        f = opt::optimize(f);
+        if !a && !b && !c {
+            break;
+        }
+    }
+    f
+}
+
+fn check(f: &IrFunction, stage: &str) {
+    if std::env::var_os("IK8B_DEBUG_MID").is_some() {
+        eprintln!("=== after {} ===\n{}", stage, super::print::print_function(f));
+    }
+    if let Err(e) = verify(f) {
+        panic!("internal error: IR verification failed after {}: {}\n{}", stage, e, super::print::print_function(f));
+    }
+}
+
+/// Global optimization level (`-O0` .. `-O2`); 2 by default.
+pub static OPT_LEVEL: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(2);
+
+/// Debug knob: `IK8B_SKIP=rotate,ivs,...` disables individual passes.
+fn skip(pass: &str) -> bool {
+    std::env::var("IK8B_SKIP").map(|v| v.split(',').any(|p| p == pass)).unwrap_or(false)
+}
+
+fn opt_level() -> u8 {
+    OPT_LEVEL.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Scalar cleanup (levels 1 and up).
+fn prepare(f: IrFunction, level: u8) -> IrFunction {
+    let mut f = opt::optimize(f);
+    if level == 0 {
+        return f;
+    }
+    f = cleanup(f);
+    check(&f, "cleanup");
+    f
+}
+
+/// Loop optimizer and late placement passes (level 2).
+fn finish(mut f: IrFunction, level: u8) -> IrFunction {
+    if level < 2 {
+        return f;
+    }
+    // Hoist invariants first so address bases are visible to IV strength reduction.
+    if !skip("licm0") && licm(&mut f) {
+        f = cleanup(f);
+        check(&f, "licm0");
+    }
+    let rots = if skip("rotate") { Vec::new() } else { rotate_loops(&mut f) };
+    check(&f, "rotate");
+    for r in &rots {
+        if !skip("ivs") {
+            optimize_ivs(&mut f, r);
+        }
+        check(&f, "ivs");
+    }
+    f = cleanup(f);
+    check(&f, "ivs-cleanup");
+
+    for _ in 0..4 {
+        if skip("narrow") || !narrow_phis(&mut f) {
+            break;
+        }
+        f = cleanup(f);
+    }
+    check(&f, "narrow");
+
+    if !skip("licm") && licm(&mut f) {
+        f = cleanup(f);
+    }
+    check(&f, "licm");
+    if !skip("sink") && sink_iv_increments(&mut f) {
+        check(&f, "sink");
+    }
+    if !skip("hoist") && hoist_consts(&mut f) {
+        check(&f, "hoist-consts");
+    }
+    f
+}
+
+/// Optimizes one function in isolation.
+pub fn run(f: IrFunction, level: u8) -> IrFunction {
+    let level = level.min(opt_level());
+    finish(prepare(f, level), level)
+}
+
+// ----------------------------------------------------------------------------------
+// Whole-program driver: inlining
+// ----------------------------------------------------------------------------------
+
+fn callees_of(f: &IrFunction, known: &dyn Fn(&str) -> bool) -> Vec<(Block, Inst, String)> {
+    let mut out = Vec::new();
+    for b in f.blocks() {
+        for &i in f.block_insts(b) {
+            if let InstData::Call { callee, .. } = f.inst_data(i) {
+                if known(callee) {
+                    out.push((b, i, callee.clone()));
+                }
+            }
+        }
+    }
+    out
+}
+
+fn inline_cost(f: &IrFunction) -> usize {
+    let mut n = 0;
+    for b in f.blocks() {
+        for &i in f.block_insts(b) {
+            match f.inst_data(i) {
+                InstData::Iconst(_) | InstData::StackAddr(_) | InstData::SymbolAddr(_) | InstData::Cast { .. }
+                | InstData::Jump { .. } | InstData::Return { .. } => {}
+                InstData::Call { .. } | InstData::CallIndirect { .. } => n += 4,
+                _ => n += 1,
+            }
+        }
+    }
+    n
+}
+
+/// Replaces the call `call_inst` (in block `b` of `f`) by the body of `g`.
+fn inline_call(f: &mut IrFunction, b: Block, call_inst: Inst, g: &IrFunction) {
+    let args = match f.inst_data(call_inst) {
+        InstData::Call { args, .. } => args.clone(),
+        _ => unreachable!(),
+    };
+    let slot_base = f.import_stack_slots(g);
+    let gcfg = Cfg::new(g);
+
+    // Continuation: everything after the call moves to a new block.
+    let insts = f.block_insts(b).to_vec();
+    let pos = insts.iter().position(|&i| i == call_inst).unwrap();
+    let cont = f.new_block();
+    *f.block_insts_mut(cont) = insts[pos + 1..].to_vec();
+    f.block_insts_mut(b).truncate(pos);
+    let result = f.inst_result(call_inst);
+    let cont_param = result.map(|r| {
+        let ty = f.value_type(r);
+        f.append_block_param(cont, ty)
+    });
+
+    // Clone the callee's blocks (parameters keep their declared types, so an
+    // argument of a different signedness is still seen as the callee declared it).
+    let mut bmap: HashMap<Block, Block> = HashMap::new();
+    let mut vmap: HashMap<Value, Value> = HashMap::new();
+    for &gb in &gcfg.rpo {
+        let nb = f.new_block();
+        bmap.insert(gb, nb);
+        for &p in g.block_params(gb) {
+            let np = f.append_block_param(nb, g.value_type(p));
+            vmap.insert(p, np);
+        }
+    }
+    for &gb in &gcfg.rpo {
+        let nb = bmap[&gb];
+        for &gi in g.block_insts(gb) {
+            let mut d = g.inst_data(gi).clone();
+            d.for_each_arg_mut(|v| *v = vmap[v]);
+            let d = match d {
+                InstData::StackAddr(s) => InstData::StackAddr(super::function::StackSlot(s.0 + slot_base)),
+                InstData::LoadSlot { slot } => InstData::LoadSlot { slot: super::function::StackSlot(slot.0 + slot_base) },
+                InstData::StoreSlot { slot, val } => {
+                    InstData::StoreSlot { slot: super::function::StackSlot(slot.0 + slot_base), val }
+                }
+                InstData::Jump { target, args } => InstData::Jump { target: bmap[&target], args },
+                InstData::Branch { cond, then_blk, then_args, else_blk, else_args } => InstData::Branch {
+                    cond,
+                    then_blk: bmap[&then_blk],
+                    then_args,
+                    else_blk: bmap[&else_blk],
+                    else_args,
+                },
+                InstData::Return { val } => {
+                    let mut a = Vec::new();
+                    if let Some(cp) = cont_param {
+                        let ty = f.value_type(cp);
+                        let v = match val {
+                            Some(v) if f.value_type(v).width() == ty.width() => v,
+                            Some(v) => {
+                                // Width mismatch (should not happen): convert explicitly.
+                                let vt = f.value_type(v);
+                                let op = if vt.width() == Width::W16 {
+                                    CastOp::Trunc
+                                } else if vt.is_signed() {
+                                    CastOp::Sext
+                                } else {
+                                    CastOp::Zext
+                                };
+                                f.append_inst(nb, InstData::Cast { op, arg: v }, ty).unwrap()
+                            }
+                            None => f.append_inst(nb, InstData::Iconst(0), ty).unwrap(),
+                        };
+                        a.push(v);
+                    }
+                    InstData::Jump { target: cont, args: a }
+                }
+                other => other,
+            };
+            let ty = g.inst_result(gi).map(|v| g.value_type(v)).unwrap_or(IrType::Void);
+            if let (Some(old), Some(new)) = (g.inst_result(gi), f.append_inst(nb, d, ty)) {
+                vmap.insert(old, new);
+            }
+        }
+    }
+    f.append_inst(b, InstData::Jump { target: bmap[&g.entry], args }, IrType::Void);
+    if let (Some(r), Some(cp)) = (result, cont_param) {
+        let mut alias = HashMap::new();
+        alias.insert(r, cp);
+        replace_uses(f, &alias);
+    }
+}
+
+/// Optimizes a whole program: per-function cleanup, bottom-up inlining, then the
+/// loop optimizer on what remains. Functions that end up with no callers are dropped.
+pub fn run_program(funcs: Vec<IrFunction>) -> HashMap<String, IrFunction> {
+    let level = opt_level();
+    let mut map: HashMap<String, IrFunction> = HashMap::new();
+    let mut names: Vec<String> = Vec::new();
+    for f in funcs {
+        names.push(f.name.clone());
+        map.insert(f.name.clone(), prepare(f, level));
+    }
+    if level >= 2 && !skip("inline") {
+        inline_program(&mut map, &names);
+    }
+    let mut out = HashMap::new();
+    for n in &names {
+        if let Some(f) = map.remove(n) {
+            out.insert(n.clone(), finish(f, level));
+        }
+    }
+    out
+}
+
+fn inline_program(map: &mut HashMap<String, IrFunction>, names: &[String]) {
+    let known: HashSet<String> = names.iter().cloned().collect();
+    let is_known = |n: &str| known.contains(n);
+
+    // Call graph facts.
+    let mut calls: HashMap<String, Vec<String>> = HashMap::new();
+    let mut sites: HashMap<String, usize> = HashMap::new();
+    let mut pinned: HashSet<String> = HashSet::new();
+    for n in names {
+        let f = &map[n];
+        let cs = callees_of(f, &is_known);
+        for (_, _, c) in &cs {
+            *sites.entry(c.clone()).or_insert(0) += 1;
+        }
+        calls.insert(n.clone(), cs.into_iter().map(|c| c.2).collect());
+        for b in f.blocks() {
+            for &i in f.block_insts(b) {
+                if let InstData::SymbolAddr(s) = f.inst_data(i) {
+                    if known.contains(s) {
+                        pinned.insert(s.clone());
+                    }
+                }
+            }
+        }
+        if n == "@main" || n.starts_with("__isr_") || !known.contains("@main") {
+            pinned.insert(n.clone());
+        }
+    }
+    // Recursive functions (any cycle through the function) are never inlined.
+    let reaches_self = |start: &str| -> bool {
+        let mut seen: HashSet<&str> = HashSet::new();
+        let mut work: Vec<&str> = calls[start].iter().map(|s| s.as_str()).collect();
+        while let Some(x) = work.pop() {
+            if x == start {
+                return true;
+            }
+            if seen.insert(x) {
+                work.extend(calls[x].iter().map(|s| s.as_str()));
+            }
+        }
+        false
+    };
+    let recursive: HashSet<String> = names.iter().filter(|n| reaches_self(n)).cloned().collect();
+
+    // Callee-first order.
+    let mut order: Vec<String> = Vec::new();
+    let mut state: HashMap<&str, u8> = HashMap::new();
+    for n in names {
+        let mut stack: Vec<(&str, usize)> = vec![(n.as_str(), 0)];
+        if state.contains_key(n.as_str()) {
+            continue;
+        }
+        state.insert(n.as_str(), 1);
+        while let Some((x, k)) = stack.pop() {
+            if k < calls[x].len() {
+                stack.push((x, k + 1));
+                let c = calls[x][k].as_str();
+                if !state.contains_key(c) {
+                    state.insert(c, 1);
+                    stack.push((c, 0));
+                }
+            } else {
+                order.push(x.to_string());
+            }
+        }
+    }
+
+    let mut inlined_everywhere: HashSet<String> = HashSet::new();
+    for n in &order {
+        let mut f = map.remove(n).unwrap();
+        let mut budget = 64;
+        loop {
+            let mut did = false;
+            for (b, i, c) in callees_of(&f, &is_known) {
+                if c == *n || recursive.contains(&c) || c == "@main" || c.starts_with("__isr_") {
+                    continue;
+                }
+                let g = &map[&c];
+                let single = sites.get(&c).copied().unwrap_or(0) == 1 && !pinned.contains(&c);
+                let small = inline_cost(g) <= 6;
+                if !(single || small) || f.num_insts() > 6000 {
+                    continue;
+                }
+                inline_call(&mut f, b, i, g);
+                if !pinned.contains(&c) {
+                    inlined_everywhere.insert(c.clone());
+                }
+                did = true;
+                break;
+            }
+            budget -= 1;
+            if !did || budget == 0 {
+                break;
+            }
+        }
+        check(&f, "inline");
+        let f = cleanup(f);
+        map.insert(n.clone(), f);
+    }
+    // Keep what is still reachable from the roots through the remaining calls.
+    let _ = inlined_everywhere;
+    let mut live: HashSet<String> = HashSet::new();
+    let mut work: Vec<String> = pinned.iter().cloned().collect();
+    while let Some(x) = work.pop() {
+        if !live.insert(x.clone()) {
+            continue;
+        }
+        if let Some(f) = map.get(&x) {
+            for (_, _, c) in callees_of(f, &is_known) {
+                work.push(c);
+            }
+        }
+    }
+    map.retain(|n, _| live.contains(n));
+}
