@@ -1,0 +1,27 @@
+[package]
+name = "ik8b-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2021"
+license = "Apache-2.0"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+ik8b = { path = ".." }
+
+# Not part of the main workspace: built only by `cargo +nightly fuzz`.
+[workspace]
+members = ["."]
+
+[[bin]]
+name = "compile"
+path = "fuzz_targets/compile.rs"
+test = false
+doc = false
+bench = false
+
+[profile.release]
+debug = 1
