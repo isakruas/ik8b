@@ -11,8 +11,8 @@ Synopsis
 
 .. code-block:: text
 
-   ./ik8b build <file.ik> [-o <out.hex>] [-O0|-O1|-O2|-O3] [--emit <hex|ir|asm>] [--report]
-   ./ik8b run   <file.ik> [-o <out.hex>] [-O0|-O1|-O2|-O3] [--report] [<sim options>]
+   ./ik8b build <file.ik> [-o <out.hex>] [-O0|-O1|-O2|-O3|-Os] [--emit <hex|ir|asm>] [--report]
+   ./ik8b run   <file.ik> [-o <out.hex>] [-O0|-O1|-O2|-O3|-Os] [--report] [<sim options>]
    ./ik8b sim   <file.hex> --mcu <device> [<sim options>]
    ./ik8b devices
    ./ik8b info
@@ -48,6 +48,14 @@ Give the compiler a source file. The device is taken from the file's mandatory
    callees up to about ten times larger than ``-O2`` does. ``-O0`` keeps just
    basic constant folding. Every level goes through the same register
    allocator and machine peephole passes.
+
+``-Os``
+   Optimize for size: ``-O2`` without path-based jump threading, loop
+   unrolling and the ``-O3`` inliner, and functions with more than one return
+   share a single copy of their epilogue (register restores and frame
+   teardown) instead of repeating it before every ``ret``. When a build at
+   another level does not fit the device's flash, the compiler builds again
+   with ``-Os`` and prints a note with both sizes.
 
 ``--emit <hex|ir|asm>``
    What to produce: ``hex`` (the default) writes the Intel HEX image to ``-o``;

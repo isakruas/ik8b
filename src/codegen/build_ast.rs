@@ -1300,7 +1300,7 @@ impl<'a> Lower<'a> {
     fn unroll_bounds(&self, start: &Expr, end: &Expr, body: &[Stmt]) -> Option<(i64, i64)> {
         const UNROLL_MAX_TRIPS: i64 = 8;
         const UNROLL_MAX_STMTS: i64 = 64;
-        if super::mid::OPT_LEVEL.load(std::sync::atomic::Ordering::Relaxed) < 3 {
+        if super::mid::OPT_LEVEL.load(std::sync::atomic::Ordering::Relaxed) < 3 || super::mid::size_mode() {
             return None;
         }
         let (Expr::Literal(lo), Expr::Literal(hi)) = (start, end) else { return None };

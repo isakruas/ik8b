@@ -1983,8 +1983,18 @@ fn skip(pass: &str) -> bool {
     std::env::var("IK8B_SKIP").map(|v| v.split(',').any(|p| p == pass)).unwrap_or(false)
 }
 
+/// Size mode (`-Os`, or the automatic retry when a build does not fit the
+/// part's flash): the -O2 pipeline without the transformations that trade code
+/// size for speed (path threading, -O3 unrolling and inlining).
+pub static SIZE_MODE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn size_mode() -> bool {
+    SIZE_MODE.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 fn opt_level() -> u8 {
-    OPT_LEVEL.load(std::sync::atomic::Ordering::Relaxed)
+    let l = OPT_LEVEL.load(std::sync::atomic::Ordering::Relaxed);
+    if size_mode() { l.min(2) } else { l }
 }
 
 /// Scalar cleanup (levels 1 and up).
@@ -2459,6 +2469,9 @@ fn set_thread_base(f: &IrFunction) {
 }
 
 pub fn thread_paths(f: &mut IrFunction, level: u8) -> bool {
+    if size_mode() {
+        return false;
+    }
     let late = THREAD_LATE.with(|c| c.get());
     // Budgets in the spirit of LLVM's jump-threading threshold (6 instructions) and
     // GCC's duplication limit (15 statements per thread), plus an allowance per
