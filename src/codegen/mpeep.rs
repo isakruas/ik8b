@@ -367,6 +367,96 @@ fn auto_increment(mf: &mut MFunc) -> bool {
     changed
 }
 
+// ------------------------------------------------------ spill-slot forwarding
+
+/// Where an allocator slot byte lives.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum SlotKey {
+    Static(u16),
+    Frame(u8),
+}
+
+fn slot_key(mf: &MFunc, inst: &MI) -> Option<(SlotKey, B, bool)> {
+    let (lo_s, hi_s) = mf.spill_static;
+    let (lo_f, hi_f) = mf.spill_frame;
+    let in_s = |a: u16| a >= lo_s && a < hi_s;
+    let in_f = |o: u8| (o as u16) >= lo_f && (o as u16) < hi_f;
+    match *inst {
+        MI::Lds(d, a) if in_s(a) => Some((SlotKey::Static(a), d, true)),
+        MI::Sts(a, r) if in_s(a) => Some((SlotKey::Static(a), r, false)),
+        MI::Ldd(d, p, o) if p == Y && in_f(o) => Some((SlotKey::Frame(o), d, true)),
+        MI::Std(p, o, r) if p == Y && in_f(o) => Some((SlotKey::Frame(o), r, false)),
+        _ => None,
+    }
+}
+
+/// Store-to-load forwarding and dead-store elimination on the register
+/// allocator's own slots (spill and split slots, which nothing else addresses).
+///
+/// Within a block, a reload of a slot byte whose value is still in a register
+/// (because it was just stored from it or loaded into it) becomes a `mov`, or
+/// disappears when it targets that same register. Stores to slots that are
+/// never read afterwards anywhere in the function are deleted.
+fn forward_spill_slots(mf: &mut MFunc) -> bool {
+    if mf.spill_static.0 == mf.spill_static.1 && mf.spill_frame.0 == mf.spill_frame.1 {
+        return false;
+    }
+    let mut changed = false;
+    let mut avail: Vec<(SlotKey, B)> = Vec::new();
+    let mut i = 0;
+    while i < mf.insts.len() {
+        let inst = mf.insts[i].clone();
+        if matches!(inst, MI::Label(_) | MI::Call { .. } | MI::Raw { .. } | MI::ParCopy(_)) || inst.is_terminator() {
+            avail.clear();
+            i += 1;
+            continue;
+        }
+        if let Some((k, r, load)) = slot_key(mf, &inst) {
+            let r = r.norm();
+            if load {
+                if let Some(&(_, src)) = avail.iter().find(|x| x.0 == k) {
+                    changed = true;
+                    if src == r {
+                        mf.insts.remove(i);
+                        continue;
+                    }
+                    mf.insts[i] = MI::mov(r, src);
+                }
+                avail.retain(|x| x.1 != r);
+                avail.push((k, r));
+            } else {
+                avail.retain(|x| x.0 != k);
+                avail.push((k, r));
+            }
+            i += 1;
+            continue;
+        }
+        // Anything that writes a register invalidates what it held.
+        let mut defs: Vec<B> = Vec::new();
+        inst.operands(&mut |o| match o {
+            Opnd::Byte(b, Role::Def | Role::UseDef, _) => defs.push(b.norm()),
+            Opnd::Word(u, Role::Def | Role::UseDef, _) => {
+                defs.push(lo(u));
+                defs.push(hi(u));
+            }
+            _ => {}
+        });
+        if matches!(inst, MI::Mul(..)) {
+            defs.push(B::r(0));
+            defs.push(B::r(1));
+        }
+        avail.retain(|x| !defs.contains(&x.1));
+        i += 1;
+    }
+    // Dead stores: slot bytes that are never loaded.
+    let loaded: std::collections::HashSet<SlotKey> = mf.insts.iter().filter_map(|x| slot_key(mf, x)).filter(|x| x.2).map(|x| x.0).collect();
+    let before = mf.insts.len();
+    let keep: Vec<bool> = mf.insts.iter().map(|x| !matches!(slot_key(mf, x), Some((k, _, false)) if !loaded.contains(&k))).collect();
+    let mut it = keep.iter();
+    mf.insts.retain(|_| *it.next().unwrap());
+    changed | (mf.insts.len() != before)
+}
+
 // ------------------------------------------------- loop pointer rebasing
 
 /// Rebases a pointer that walks a loop so the loop's own accesses advance it.
@@ -661,6 +751,9 @@ pub fn run(mf: &mut MFunc, feat: &Features, _two_way: bool) {
         let mut changed = mra::dce(mf);
         changed |= compare_elim(mf, feat);
         changed |= word_immediates(mf, feat);
+        if !std::env::var("IK8B_SKIP").map(|v| v.split(',').any(|p| p == "spillfwd")).unwrap_or(false) {
+            changed |= forward_spill_slots(mf);
+        }
         if feat.adiw {
             changed |= auto_increment(mf);
             if !_two_way {

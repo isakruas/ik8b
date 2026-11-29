@@ -53,17 +53,18 @@ Mean over the 256 seeds, with avr-gcc 7.3.0:
 
 | Level | ik8b cycles | avr-gcc cycles | gcc / ik8b | ik8b size | avr-gcc size |
 |---|---|---|---|---|---|
-| -O0 | 414,356 | 770,995 | 1.86x | 3,268 B | 4,200 B |
-| -O1 | 308,370 | 312,979 | 1.01x | 3,296 B | 3,140 B |
-| -O2 | 306,522 | 315,187 | 1.03x | 3,366 B | 3,386 B |
-| -O3 | 267,005 | 267,983 | 1.00x | 4,566 B | 6,208 B |
+| -O0 | 412,301 | 770,995 | 1.87x | 3,158 B | 4,200 B |
+| -O1 | 302,964 | 312,979 | 1.03x | 3,128 B | 3,140 B |
+| -O2 | 291,208 | 315,187 | 1.08x | 3,496 B | 3,386 B |
+| -O3 | 262,675 | 267,983 | 1.02x | 5,328 B | 6,208 B |
 
 A ratio above 1 means ik8b is faster. ik8b produces correct results at every
-level. It is 1.86x faster than gcc at `-O0`, 1% faster at `-O1`, 3% faster at
-`-O2` and level with it at `-O3`, and its code is smaller than gcc's at every
-level except `-O1` (3% larger).
+level and is faster than gcc at all four: 1.87x at `-O0`, 3% at `-O1`, 8% at
+`-O2` and 2% at `-O3`. Its code is smaller than gcc's at `-O0`, `-O1` and
+`-O3`, and 3% larger at `-O2`.
 
-What closed the gap to gcc (it was 23% at `-O1`, 3% at `-O2` and 6% at `-O3`):
+What closed the gap to gcc (gcc used to be 23% faster at `-O1`, 3% at `-O2`
+and 6% at `-O3`):
 
 - **Promotion of the parser state.** `$ps`, `$cr` and `$cnt` are arrays whose
   address is passed to `@feed`. Once `@feed` is inlined, nothing else sees the
@@ -73,15 +74,13 @@ What closed the gap to gcc (it was 23% at `-O1`, 3% at `-O2` and 6% at `-O3`):
   the parser's `switch` sets the next state to a constant, so the threader
   routes it past the loop header straight to the next case's code instead of
   re-testing the state on every byte.
+- **Live-range splitting.** The inner loop keeps more values alive across the
+  indirect handler call than there are call-saved registers. Instead of
+  spilling them everywhere, the allocator keeps them in registers in the loop
+  and saves them to RAM only around the call.
 - **`-O1` inlining and loop passes.** `-O1` now inlines functions called once,
   promotes locals, threads jumps and runs the loop passes (rotation, induction
   variables, invariant hoisting).
-
-What is left: with the parser state in registers, the inner loop keeps more
-values alive across the indirect handler call than there are call-saved
-registers, and the allocator spills some of them to fixed RAM slots. The
-allocator does not split live ranges, so a spilled value is reloaded at every
-use in the loop instead of only around the call.
 
 ## Reproduce
 

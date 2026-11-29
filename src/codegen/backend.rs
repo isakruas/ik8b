@@ -236,6 +236,7 @@ pub fn compile_program(
         super::mopt::run(&mut mf);
 
         let mut nspills = 0u32;
+        let (sram_before, frame_before) = (sram_cursor, frame_cursor);
         let alloc = {
             let mut new_slot = |size: u16| -> SlotLoc {
                 nspills += 1;
@@ -253,6 +254,8 @@ pub fn compile_program(
             mra::allocate(&mut mf, &mut env)?
         };
         spills += nspills;
+        mf.spill_static = (sram_before, sram_cursor);
+        mf.spill_frame = (frame_before, frame_cursor);
 
         let fenv = FinishEnv { feat: &feat, conv, frame_size: frame_cursor - 1, ret_addr_bytes };
         let fin = mfin::finish(&mut mf, &alloc, &fenv);

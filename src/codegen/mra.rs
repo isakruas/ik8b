@@ -496,6 +496,7 @@ fn base_of_phys(u: Unit) -> u8 {
 pub fn allocate(mf: &mut MFunc, env: &mut AllocEnv) -> Result<Allocation, String> {
     let mut pinned: HashSet<Unit> = HashSet::new();
     let mut slot_of: HashMap<Unit, SlotLoc> = HashMap::new();
+    let mut split_slot: HashMap<Unit, SlotLoc> = HashMap::new();
     for round in 0..40 {
         dce(mf);
         let cfg = build_cfg(mf);
@@ -702,9 +703,249 @@ pub fn allocate(mf: &mut MFunc, env: &mut AllocEnv) -> Result<Allocation, String
             }
         }
         if std::env::var("IK8B_DEBUG_SPILL").is_ok() { eprintln!("== {} round {} groups {:?}", mf.name, round, groups); for (i, m) in mf.insts.iter().enumerate() { eprintln!("{:4} {:?}", i, m); } }
-        spill(mf, env, &groups, &mut pinned, &mut slot_of);
+        // Split before spilling: a value that is only in the way across calls or
+        // through loops that do not use it is kept in memory just there, when that
+        // costs less than reloading it at every use.
+        let mut points: Vec<SplitPoint> = Vec::new();
+        let mut rest: Vec<Vec<Unit>> = Vec::new();
+        if !skip_split() {
+            let loops = natural_loops(&cfg);
+            for g in groups {
+                let spill_cost: f64 = g.iter().map(|&m| nodes[find(&nodes, m - FIRST_VREG) as usize].cost).fold(0f64, f64::max);
+                let mut pts = Vec::new();
+                let mut c = 0f64;
+                for &m in &g {
+                    if pinned.contains(&m) {
+                        continue;
+                    }
+                    let (p, k) = plan_split(mf, &cfg, &lv, &loops, m);
+                    pts.extend(p);
+                    c += k;
+                }
+                if !pts.is_empty() && c < spill_cost {
+                    for &m in &g {
+                        if !split_slot.contains_key(&m) {
+                            let size = if mf.kind(m) == Kind::Word { 2 } else { 1 };
+                            split_slot.insert(m, (env.new_slot)(size));
+                        }
+                    }
+                    points.extend(pts);
+                } else {
+                    rest.push(g);
+                }
+            }
+        } else {
+            rest = groups;
+        }
+        if !points.is_empty() {
+            apply_splits(mf, env.feat, &mut pinned, &split_slot, points);
+        }
+        if !rest.is_empty() {
+            spill(mf, env, &rest, &mut pinned, &mut slot_of);
+        }
     }
     Err(format!("backend: spilling did not converge in {}", mf.name))
+}
+
+// ------------------------------------------------------ live-range splitting
+
+/// Natural loops of the machine CFG as `(header, body)`, back edges that share a
+/// header merged into one loop.
+pub fn natural_loops(cfg: &Cfg) -> Vec<(usize, Vec<bool>)> {
+    let n = cfg.blocks.len();
+    if n == 0 {
+        return Vec::new();
+    }
+    let mut state = vec![0u8; n];
+    let mut back: Vec<(usize, usize)> = Vec::new();
+    let mut stack: Vec<(usize, usize)> = vec![(0, 0)];
+    state[0] = 1;
+    while let Some(&mut (b, ref mut i)) = stack.last_mut() {
+        if *i < cfg.succs[b].len() {
+            let s = cfg.succs[b][*i];
+            *i += 1;
+            if state[s] == 0 {
+                state[s] = 1;
+                stack.push((s, 0));
+            } else if state[s] == 1 {
+                back.push((b, s));
+            }
+        } else {
+            state[b] = 2;
+            stack.pop();
+        }
+    }
+    let mut headers: Vec<usize> = back.iter().map(|e| e.1).collect();
+    headers.sort();
+    headers.dedup();
+    headers
+        .into_iter()
+        .map(|h| {
+            let mut body = vec![false; n];
+            body[h] = true;
+            let mut work: Vec<usize> = back.iter().filter(|e| e.1 == h).map(|e| e.0).collect();
+            while let Some(x) = work.pop() {
+                if !body[x] {
+                    body[x] = true;
+                    work.extend(cfg.preds[x].iter().copied());
+                }
+            }
+            (h, body)
+        })
+        .collect()
+}
+
+/// Where a split stores (`store == true`) or reloads a unit: before instruction `pos`.
+struct SplitPoint {
+    pos: usize,
+    store: bool,
+    unit: Unit,
+}
+
+/// Plans the splitting of `u`'s live range so that it is in memory, not in a
+/// register, wherever it is live but unused across a call or through a loop:
+///
+/// * **Around calls.** Within a block, each stretch between two mentions of `u`
+///   (or a block boundary) that contains a call is bridged through `u`'s split
+///   slot: a store where the stretch begins and a reload where it ends. The
+///   reload redefines `u`, so `u` is no longer live across the call and stops
+///   competing with the registers the call clobbers.
+/// * **Around loops.** When `u` is live through a loop that never mentions it,
+///   it is stored at the end of the blocks that enter the loop and reloaded at
+///   the top of the loop's exit blocks (which must only be reached from the
+///   loop), freeing its register for the whole loop body.
+///
+/// Returns the points and their cost in estimated executions.
+fn plan_split(mf: &MFunc, cfg: &Cfg, lv: &Liveness, loops: &[(usize, Vec<bool>)], u: Unit) -> (Vec<SplitPoint>, f64) {
+    let ents: Vec<usize> = if mf.kind(u) == Kind::Word { vec![ent(lo(u)), ent(hi(u))] } else { vec![ent(lo(u))] };
+    let mentions = |inst: &MI| -> bool {
+        let mut hit = false;
+        inst.operands(&mut |o| match o {
+            Opnd::Byte(b, _, _) => hit |= b.0 == u,
+            Opnd::Word(w, _, _) => hit |= w == u,
+        });
+        hit
+    };
+    let live_in_block = |set: &BitSet| ents.iter().any(|&e| set.get(e));
+    let mut points: Vec<SplitPoint> = Vec::new();
+    let mut cost = 0f64;
+    let (mut us, mut ds, mut ks) = (Vec::new(), Vec::new(), Vec::new());
+
+    // Loops first: a loop split also covers the calls inside the loop.
+    let mut in_split_loop = vec![false; cfg.blocks.len()];
+    for (h, body) in loops {
+        if !live_in_block(&lv.live_in[*h]) {
+            continue;
+        }
+        let untouched = (0..cfg.blocks.len()).filter(|&b| body[b]).all(|b| {
+            let (s, e) = cfg.blocks[b];
+            !mf.insts[s..e].iter().any(|i| mentions(i))
+        });
+        if !untouched || (0..cfg.blocks.len()).any(|b| body[b] && in_split_loop[b]) {
+            continue;
+        }
+        let entries: Vec<usize> = cfg.preds[*h].iter().copied().filter(|&p| !body[p]).collect();
+        let mut exits: Vec<usize> = Vec::new();
+        for b in 0..cfg.blocks.len() {
+            if body[b] {
+                for &x in &cfg.succs[b] {
+                    if !body[x] && !exits.contains(&x) {
+                        exits.push(x);
+                    }
+                }
+            }
+        }
+        let dedicated = exits.iter().all(|&x| cfg.preds[x].iter().all(|&p| body[p]));
+        if entries.is_empty() || !dedicated {
+            continue;
+        }
+        let mut c = 0f64;
+        let mut pts = Vec::new();
+        for &p in &entries {
+            let (s, e) = cfg.blocks[p];
+            let pos = if e > s && mf.insts[e - 1].is_terminator() { e - 1 } else { e };
+            pts.push(SplitPoint { pos, store: true, unit: u });
+            c += cfg.freq[p];
+        }
+        for &x in &exits {
+            if live_in_block(&lv.live_in[x]) {
+                let (xs, _) = cfg.blocks[x];
+                let pos = if matches!(mf.insts[xs], MI::Label(_)) { xs + 1 } else { xs };
+                pts.push(SplitPoint { pos, store: false, unit: u });
+                c += cfg.freq[x];
+            }
+        }
+        for b in 0..cfg.blocks.len() {
+            if body[b] {
+                in_split_loop[b] = true;
+            }
+        }
+        points.extend(pts);
+        cost += c;
+    }
+
+    // Calls, block by block, outside the loops split above.
+    for (bi, &(s, e)) in cfg.blocks.iter().enumerate() {
+        if in_split_loop[bi] {
+            continue;
+        }
+        // Liveness after each instruction, walking backwards.
+        let mut live = lv.live_out[bi].clone();
+        let mut live_after: Vec<bool> = vec![false; e - s];
+        for i in (s..e).rev() {
+            live_after[i - s] = live_in_block(&live);
+            uses_defs(mf, &mf.insts[i], &mut us, &mut ds);
+            kills(&us, &ds, &mut ks);
+            for &x in &ks {
+                live.clear(x);
+            }
+            for &x in &us {
+                live.set(x);
+            }
+        }
+        // Stretches between mentions.
+        let first = if matches!(mf.insts[s], MI::Label(_)) { s + 1 } else { s };
+        let mut start = first;
+        let mut has_call = false;
+        let mut live_through = false;
+        for i in first..=e {
+            let end_here = i == e || mentions(&mf.insts[i]) || mf.insts[i].is_terminator();
+            if i < e && matches!(mf.insts[i], MI::Call { .. }) && live_after[i - s] {
+                has_call = true;
+                live_through = true;
+            }
+            if end_here {
+                if has_call && live_through {
+                    points.push(SplitPoint { pos: start, store: true, unit: u });
+                    points.push(SplitPoint { pos: i, store: false, unit: u });
+                    cost += 2.0 * cfg.freq[bi];
+                }
+                start = i + 1;
+                has_call = false;
+                live_through = false;
+            }
+        }
+    }
+    (points, cost)
+}
+
+/// Inserts the store/reload code of the chosen splits.
+fn apply_splits(mf: &mut MFunc, feat: &Features, pinned: &mut HashSet<Unit>, slots: &HashMap<Unit, SlotLoc>, mut points: Vec<SplitPoint>) {
+    // Highest position first; at one position the reload goes before the store
+    // (insert the store first, then the reload in front of it).
+    points.sort_by(|a, b| b.pos.cmp(&a.pos).then(b.store.cmp(&a.store)));
+    for p in points {
+        let mut code: Vec<MI> = Vec::new();
+        let n = if mf.kind(p.unit) == Kind::Word { 2 } else { 1 };
+        for i in 0..n {
+            slot_access(mf, feat, pinned, &mut code, slots[&p.unit], i as u16, B(p.unit, i == 1), !p.store);
+        }
+        mf.insts.splice(p.pos..p.pos, code);
+    }
+}
+
+fn skip_split() -> bool {
+    std::env::var("IK8B_SKIP").map(|v| v.split(',').any(|p| p == "split")).unwrap_or(false)
 }
 
 fn find(nodes: &[Node], mut n: u32) -> u32 {
