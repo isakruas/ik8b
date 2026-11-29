@@ -47,6 +47,7 @@ The following words are reserved and may not be used as identifiers:
 
    * ``import``
    * ``target``
+   * ``boot``
    * ``const``
    * ``isr``
    * ``mut``
