@@ -31,6 +31,22 @@
     $font[5] -> $b
     ? $b != 62 { 0 -> $ok }
 
+    # Flash arrays: the initializer fills every element in program memory
+    # (the data used to be missing from the image, so reads returned the
+    # bytes of whatever code sat at a RAM-slot address).
+    flash imut $tbl: u8[8] = 0x5A
+    ram mut $sum: u16 = 0
+    loop 0..8 -> $j {
+        $tbl[$j] ->+ $sum
+    }
+    ? $sum != 720 { 0 -> $ok }
+    flash imut $wtbl: u16[3] = 0x1234
+    ram mut $wv: u16 = $wtbl[2]
+    ? $wv != 0x1234 { 0 -> $ok }
+    flash imut $stbl: i8[2] = -3
+    ram mut $sv: i8 = $stbl[1]
+    ? $sv != -3 { 0 -> $ok }
+
     # Validate output
     ram mut $res_arr: u8[1] = 0
     $ok -> $res_arr[0]

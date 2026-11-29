@@ -60,7 +60,9 @@ Sharing data with the main loop
 ===============================
 
 An ISR and ``@main`` communicate through ordinary variables — typically a
-file-scope ``ram mut`` variable, as ``$ticks`` above. Because an interrupt can
+file-scope ``ram mut`` variable, as ``$ticks`` above. Every access to a
+file-scope variable is a real load or store, so the main loop sees each new
+value the ISR writes. Because an interrupt can
 fire between any two instructions, reads and writes of multi-byte variables that
 the main code shares with an ISR should be made **atomic**. The ``std/atomic``
 module gives you a critical section that saves and restores the global interrupt

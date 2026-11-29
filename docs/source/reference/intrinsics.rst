@@ -119,21 +119,28 @@ These are the only built-in functions. Everything else that looks like
 
    The sequence is:
 
-   #. push the callee-saved register file (``r2``–``r15``) and a resume address
-      onto the **current** stack;
+   #. push the frame pointer (``r28``/``r29``) and a resume address onto the
+      **current** stack;
    #. store the resulting stack pointer through ``$old_sp_ptr``;
    #. load the stack pointer from ``$new_sp`` and ``RET`` into that context,
       which continues at *its* saved resume address.
 
-   When another ``@swtch`` later switches back, this call restores ``r2``–``r15``
-   and execution continues right after it. A freshly created context is entered
-   by hand-building a stack whose top holds the entry address (so the first
-   switch's ``RET`` lands there).
+   The compiler keeps no other value in a register across the call: everything
+   the function still needs afterwards is reloaded from memory. When another
+   ``@swtch`` later switches back, this call restores ``r28``/``r29`` and
+   execution continues right after it.
+
+   A freshly created context is entered by hand-building a stack whose top holds
+   the entry address, so the first switch's ``RET`` lands there. The address is
+   the function's word address (``&@task``), stored like a return address:
+   high byte at the lower address, low byte above it. Parts with more than
+   128 KB of flash (the ATmega2560/2561 family and the larger XMEGAs) have a
+   22-bit PC and pop **three** bytes: put a zero byte (bits 21..16) below the
+   high byte and point ``$new_sp`` one byte lower.
 
    ``@swtch`` **must run with interrupts disabled** (inside a critical section or
-   an ISR), because it writes the stack pointer in two non-atomic steps. It saves
-   the classic/modern ABI callee-saved class ``r2``–``r15``; the reduced
-   ``AVRrc`` core lacks that register range, so the compiler rejects ``@swtch``
+   an ISR), because it writes the stack pointer in two non-atomic steps. The
+   reduced ``AVRrc`` core is not supported: the compiler rejects ``@swtch``
    there with an error.
 
 Notes

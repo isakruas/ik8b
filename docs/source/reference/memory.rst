@@ -32,9 +32,10 @@ dereferenced as if it were SRAM.
    :doc:`/toolchain/devices`):
 
    * ``eeprom`` storage uses the classic ``EECR``/``EEAR``/``EEDR`` access
-     protocol and is supported on the classic cores (``AVRe``/``AVRe+``) only.
-     On ``AVRxt``, ``AVRxm``, and ``AVRrc`` targets an ``eeprom`` declaration
-     is rejected at compile time.
+     protocol, at each part's own register addresses, and is supported on the
+     classic cores (``AVRe``/``AVRe+``) only. On ``AVRxt``, ``AVRxm``, and
+     ``AVRrc`` targets an ``eeprom`` declaration is rejected at compile time
+     (see `EEPROM variables`_).
    * ``flash`` data reads use the ``LPM`` instruction, which the reduced
      ``AVRrc`` core does not have; ``flash`` declarations are rejected on
      ``AVRrc`` targets.
@@ -62,6 +63,74 @@ A scalar (or array) variable is declared as::
   elements.
 * The initialiser is mandatory.
 
+A declaration inside a function body is a local of that function. The same
+forms are allowed at file scope, see `File-scope variables`_ below.
+
+.. _file-scope-variables:
+
+File-scope variables
+====================
+
+A ``ram`` or ``flash`` declaration written outside any function declares one
+object shared by every function and ISR in the program:
+
+.. code-block:: text
+
+   ram mut   $ticks:  u16   = 0       # written by an ISR, read by @main
+   ram mut   $log:    u8[8] = 0
+   ram imut  $limit:  u8    = 200
+   ram mut   $handler: fn(u8) -> u8 = &@default_handler
+   flash imut $gamma: u8[4] = 0x40    # read-only table in program memory
+
+* A RAM variable gets a fixed SRAM address. Startup clears that storage, and the
+  initialiser is stored when ``@main`` starts, before its first statement (so a
+  zero initialiser costs nothing). A flash variable's bytes are part of the
+  program image.
+* The initialiser must be a compile-time constant (a literal, a negated literal,
+  a value ``const``) or ``&@function``. As for locals, an array initialiser
+  fills every element.
+* Every read and every write is a real memory access: the compiler never keeps
+  a file-scope variable in a register across statements, calls or loop
+  iterations. A value an ISR stores is therefore seen by the next read in
+  ``@main`` (the same guarantee C gives a ``volatile`` object). A multi-byte
+  value can still be torn by an interrupt that fires between its byte
+  accesses; see :doc:`interrupts`.
+* The name is visible in every function. A parameter or local cannot reuse it,
+  and two file-scope variables cannot share a name.
+* ``eeprom`` and ``str`` variables are not allowed at file scope. Declare those
+  inside a function.
+
+EEPROM variables
+================
+
+An ``eeprom`` variable lives in the EEPROM, and every read or write of it is
+an EEPROM access. It has static storage: each declaration names one fixed
+EEPROM location, wherever in the program it appears.
+
+.. code-block:: text
+
+   @count_boot() -> u16 {
+       eeprom mut $boots: u16 = 0   # 0 is programmed with the chip, once
+       1 ->+ $boots                 # survives resets and power cycles
+       return $boots
+   }
+
+* The initialiser must be a compile-time constant. It is the value the
+  variable holds when the chip is programmed: the compiler writes it to the
+  ``.eep`` image next to the HEX (see :doc:`/toolchain/cli`). Running the
+  declaration stores nothing, so the value written last is what the next run,
+  call or loop iteration reads.
+* Arrays (``eeprom mut $log: u8[16] = 0``), run-time indices and
+  ``eeprom ptr`` pointers work as for RAM. Each element access is a separate
+  EEPROM operation.
+* A write waits for the previous one to finish and keeps interrupts disabled
+  only for the two-instruction ``EEMPE``/``EEPE`` sequence the hardware
+  requires. An EEPROM write takes milliseconds on real hardware; the built-in
+  simulator completes it in a few cycles.
+* EEPROM variables need a classic EEPROM controller (``AVRe``/``AVRe+``);
+  other cores reject them, and a program whose EEPROM variables do not fit
+  the device's EEPROM is rejected at build time.
+
 Pointer declarations
 ====================
 
@@ -81,7 +150,7 @@ The pointer variable always lives in SRAM; the leading space describes its
 
 .. code-block:: text
 
-   *$p -> $value          # store through the pointer
+   $value -> *$p          # store through the pointer
    ram imut $x: u8 = *$p  # load through the pointer
 
 Pointer arithmetic works in element units and is commonly used to walk buffers:
@@ -92,6 +161,28 @@ Pointer arithmetic works in element units and is commonly used to walk buffers:
 
 The offset counts elements, not bytes: on a ``ptr ram u16``, ``$p + 1`` is two
 bytes past ``$p``.
+
+A pointer can also be indexed like an array: ``$p[i]`` is ``*($p + i)``. The
+element is the pointee type, it is read from the space the pointer points into,
+and the base is the address the pointer holds (not the pointer variable's own
+storage):
+
+.. code-block:: text
+
+   ram mut $buf: u16[4] = 0
+   ram ptr u16 $q = &$buf[1]
+   0x1234 -> $q[2]                 # writes $buf[3]
+
+Where flash data lives
+======================
+
+Flash tables and ``flash str`` bytes are placed right after the interrupt
+vector table and the startup code, ahead of every function, because ``LPM``
+(and therefore a flash pointer) reaches only the first 64 KB of program memory.
+A program whose flash data would still end beyond 64 KB is rejected at build
+time rather than read through a truncated address. Likewise, a function pointer
+is a 16-bit word address, so a function whose address is taken must lie in the
+first 128 KB; the build fails otherwise.
 
 String declarations
 ===================
@@ -165,7 +256,7 @@ No heap, no hidden copies
 =========================
 
 There is no dynamic allocation in ik. Every byte of data has a statically
-known home: a global, a function-local in SRAM, EEPROM, or Flash. Library
+known home: a file-scope variable, a function-local in SRAM, EEPROM, or Flash. Library
 functions never allocate on your behalf — when one needs a buffer, you pass a
 pointer to storage you declared. This keeps memory use exact and analysable,
 which is what the ``--report`` build option measures (see

@@ -62,8 +62,10 @@
 }
 
 # Formats a signed 16-bit integer as a NUL-terminated decimal string.
+# The magnitude is taken in u16, so -32768 (whose negation does not fit
+# in i16) is formatted correctly too.
 @itoa($val: i16, $buf: ptr ram u8) {
-    ram mut $v: i16 = $val
+    ram mut $v: u16 = $val
     ram mut $i: u16 = 0
 
     ? $v == 0 {
@@ -73,7 +75,7 @@
     }
 
     ram mut $is_neg: bool = false
-    ? $v < 0 {
+    ? $val < 0 {
         true -> $is_neg
         0 - $v -> $v
     }
@@ -82,7 +84,7 @@
     ram mut $t_idx: u16 = 0
     loop 0..6 -> $step {
         ? $v != 0 {
-            ram imut $rem: i16 = $v % 10
+            ram imut $rem: u16 = $v % 10
             ram imut $digit: u8 = $rem + 48
             $digit -> $temp[$t_idx]
             $t_idx + 1 -> $t_idx

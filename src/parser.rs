@@ -26,6 +26,10 @@ pub enum ASTNode {
     /// `isr TIMER0_COMPA { ... }`). Has no parameters or return value; the
     /// backend emits a vector-table jump, a full context save/restore, and `reti`.
     Isr { vector: String, body: Vec<Stmt> },
+    /// A file-scope variable (`ram mut $ticks: u16 = 0`, `flash imut $t: u8[4] = 1`):
+    /// one statically allocated object shared by every function and ISR. `decl`
+    /// is always a `Stmt::VarDecl`; `line` is where it is declared.
+    Global { decl: Stmt, line: usize },
 }
 
 /// Represents statements that execute sequentially in a subroutine body.
@@ -308,6 +312,9 @@ impl Parser {
                             TokenKind::Keyword(ref kw) if kw == "isr" => {
                                 block_nodes.push(self.parse_isr()?);
                             }
+                            TokenKind::Keyword(ref kw) if kw == "ram" || kw == "eeprom" || kw == "flash" => {
+                                block_nodes.push(self.parse_global()?);
+                            }
                             TokenKind::Identifier(ref name) if name.starts_with('@') => {
                                 block_nodes.push(self.parse_function()?);
                             }
@@ -326,13 +333,23 @@ impl Parser {
                 TokenKind::Keyword(ref kw) if kw == "isr" => {
                     nodes.push(self.parse_isr()?);
                 }
+                TokenKind::Keyword(ref kw) if kw == "ram" || kw == "eeprom" || kw == "flash" => {
+                    nodes.push(self.parse_global()?);
+                }
                 TokenKind::Identifier(ref name) if name.starts_with('@') => {
                     nodes.push(self.parse_function()?);
                 }
-                _ => return Err(format!("Expected top-level declaration (target, import, const, function or isr), got {} at line {}", tok.describe(), tok.line)),
+                _ => return Err(format!("Expected top-level declaration (target, import, const, variable, function or isr), got {} at line {}", tok.describe(), tok.line)),
             }
         }
         Ok(nodes)
+    }
+
+    /// Parses a file-scope variable declaration (same syntax as a local one).
+    fn parse_global(&mut self) -> Result<ASTNode, String> {
+        let line = self.peek(0).map_or(0, |t| t.line);
+        let decl = self.parse_statement()?;
+        Ok(ASTNode::Global { decl, line })
     }
 
     /// Parses an `import` statement, recursively loading, lexing, and parsing
@@ -440,9 +457,21 @@ impl Parser {
             _ => return Err(format!("Expected type: {} at line {}", ty_tok.describe(), ty_tok.line)),
         };
         self.consume(Some(TokenKind::Symbol("=".to_string())))?;
+        // A negative constant is written with a leading minus sign; the lexer
+        // always produces `-` as a symbol, so it is folded here.
+        let negative = matches!(self.peek(0).map(|t| &t.kind), Some(TokenKind::Symbol(s)) if s == "-");
+        if negative {
+            self.consume(None)?;
+        }
         let val_tok = self.consume(None)?;
         let value = match val_tok.kind {
-            TokenKind::Number(v) => v,
+            TokenKind::Number(v) => {
+                if negative {
+                    -v
+                } else {
+                    v
+                }
+            }
             _ => return Err(format!("Expected number: {} at line {}", val_tok.describe(), val_tok.line)),
         };
         Ok(ASTNode::Const { name, ty, value })
@@ -685,15 +714,20 @@ impl Parser {
                 Ok(Stmt::LoopRange { start: start_expr, end: end_expr, var_name, body })
             }
             TokenKind::Keyword(ref kw) if kw == "return" => {
-                self.consume(None)?;
+                let ret_tok = self.consume(None)?;
                 let mut val = None;
+                // The value of a `return` must start on the same line: a bare
+                // `return` followed by a statement on the next line returns no
+                // value (the next line is a separate, unreachable statement).
                 if let Some(t) = self.peek(0) {
-                    if let TokenKind::Symbol(ref sym) = t.kind {
-                        if sym != "}" {
+                    if t.line == ret_tok.line {
+                        if let TokenKind::Symbol(ref sym) = t.kind {
+                            if sym != "}" {
+                                val = Some(self.parse_expr()?);
+                            }
+                        } else {
                             val = Some(self.parse_expr()?);
                         }
-                    } else {
-                        val = Some(self.parse_expr()?);
                     }
                 }
                 Ok(Stmt::Return { val })

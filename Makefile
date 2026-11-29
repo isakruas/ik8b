@@ -67,7 +67,6 @@ test-std: build
 	    fi; \
 	    out="$$compile_out"; \
 	    rm -f $$tmp_src $$hex; \
-	    if echo "$$out" | grep -q "HEX overflows flash"; then continue; fi; \
 	    ran=$$((ran+1)); total_runs=$$((total_runs+1)); \
 	    if echo "$$out" | grep -q "DID NOT HALT"; then echo "  -> $$mcu ($$core,$$sram B): FAIL (did not halt -- hit instruction limit)"; suite_fail=1; continue; fi; \
 	    r16=$$(echo "$$out" | grep -o 'R16 = 0x[0-9A-Fa-f]*' | awk '{print $$3}'); \
@@ -93,9 +92,11 @@ test-unit: build
 	@echo "=========================================================="
 	docker run --rm -v "$(shell pwd):/volume" -w /volume rust:latest cargo test --release
 
-# Validate ISR/vector binding coverage for all devices in src/vectors.rs.
+# Validate ISR/vector binding coverage for all devices in src/vectors.rs, then
+# run the interrupt-driven programs in tests/interrupts.
 test-interrupts: build
 	@tests/test_interrupt_vectors.sh
+	@tests/interrupts/run.sh
 
 # Clean cargo build artifacts and test HEX files
 clean:

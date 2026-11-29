@@ -76,8 +76,26 @@ Two independent gates must be open before a handler runs:
 Sharing data and atomicity
 ==========================
 
-An ISR communicates with the main program through ordinary variables, usually a
-file-scope ``ram mut``. Because an interrupt can fire between any two
+An ISR communicates with the main program through file-scope variables (see
+:ref:`file-scope variables <file-scope-variables>`). Every access to one is a
+real memory access, so ``@main`` sees a value as soon as the ISR has stored it:
+
+.. code-block:: text
+
+   ram mut $ticks: u16 = 0
+
+   isr TIMER0_COMPA {
+       1 ->+ $ticks
+   }
+
+   @main {
+       # ... set up the timer and @sei() ...
+       loop * {
+           ? $ticks >= 1000 { ... }   # re-read on every pass
+       }
+   }
+
+Because an interrupt can fire between any two
 instructions, a multi-byte object shared between the main code and an ISR can be
 read or written halfway through. Guard such accesses with a critical section
 from :doc:`/library/atomic`:

@@ -119,6 +119,7 @@ pub fn compile_program(
     consts: &HashMap<String, u16>,
     str_data: &HashMap<String, u16>,
     ret_addr_bytes: u8,
+    eeprom: Option<crate::devices::EepromRegs>,
 ) -> Result<ProgramOut, String> {
     let feat = Features::of(core);
     let g = call_graph(funcs);
@@ -140,6 +141,16 @@ pub fn compile_program(
             for r in &reach[name] {
                 *root_count.entry(r.clone()).or_insert(0) += 1;
             }
+        }
+    }
+
+    // A re-entrant function keeps its frame pointer in Y across every call,
+    // so everything it can reach must hand Y back unchanged.
+    let mut preserve_y: HashSet<String> = HashSet::new();
+    for (name, _) in order {
+        let reentrant = recursive.contains(name) || root_count.get(name).copied().unwrap_or(0) >= 2;
+        if reentrant {
+            preserve_y.extend(reach[name].iter().cloned());
         }
     }
 
@@ -222,7 +233,7 @@ pub fn compile_program(
             }
         }
 
-        let cx = Ctx { core, feat, consts, str_data, clobbers: &clobbers, ret_addr_bytes };
+        let cx = Ctx { core, feat, consts, str_data, clobbers: &clobbers, ret_addr_bytes, eeprom };
         let sel = isel::select(f, &cx, &slot_loc, *is_isr)?;
         let mut mf: MFunc = sel.mf;
         for r in sel.runtime {
@@ -257,7 +268,13 @@ pub fn compile_program(
         mf.spill_static = (sram_before, sram_cursor);
         mf.spill_frame = (frame_before, frame_cursor);
 
-        let fenv = FinishEnv { feat: &feat, conv, frame_size: frame_cursor - 1, ret_addr_bytes };
+        let fenv = FinishEnv {
+            feat: &feat,
+            conv,
+            frame_size: frame_cursor - 1,
+            ret_addr_bytes,
+            preserve_y: preserve_y.contains(name),
+        };
         let fin = mfin::finish(&mut mf, &alloc, &fenv);
         regs_used = regs_used.max(fin.regs_used);
         clobbers.insert(name.clone(), fin.clobbers);
@@ -297,10 +314,12 @@ pub fn compile_program(
 
 /// `@main` copies RAM string literals into place before anything reads them.
 fn insert_string_inits(mf: &mut MFunc, str_data: &HashMap<String, u16>) {
-    if str_data.is_empty() {
+    // Only string literals; file-scope variables share the map but start cleared.
+    let mut entries: Vec<(&String, u16)> =
+        str_data.iter().filter(|(k, _)| k.starts_with("$str:")).map(|(k, v)| (k, *v)).collect();
+    if entries.is_empty() {
         return;
     }
-    let mut entries: Vec<(&String, u16)> = str_data.iter().map(|(k, v)| (k, *v)).collect();
     entries.sort_by_key(|(_, a)| *a);
     let mut code: Vec<MI> = Vec::new();
     let mut next_addr: Option<u16> = None;

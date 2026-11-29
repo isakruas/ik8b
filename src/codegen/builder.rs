@@ -165,8 +165,12 @@ impl Builder {
             if preds.len() == 1 {
                 self.read_var(var, preds[0])
             } else if preds.is_empty() {
-                // Read of a value with no reaching def (e.g. uninitialized): define 0.
-                let z = self.f.append_inst(block, InstData::Iconst(0), ty);
+                // Read of a value with no reaching def (an unreachable block, e.g.
+                // the code after an endless loop): define 0. The block may already
+                // be terminated, so the constant goes at its start, never after the
+                // terminator.
+                let (inst, z) = self.f.create_inst(InstData::Iconst(0), ty);
+                self.f.block_insts_mut(block).insert(0, inst);
                 z.expect("non-void iconst has a result")
             } else {
                 let param = self.f.append_block_param(block, ty);

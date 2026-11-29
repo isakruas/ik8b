@@ -26,6 +26,7 @@ impl CodeGenerator {
         self.instructions.clear();
         self.sram_free_ptr = self.sram_start;
         self.eeprom_free_ptr = 0;
+        self.eeprom_image.clear();
         self.warnings.clear();
     }
 
@@ -228,7 +229,22 @@ impl CodeGenerator {
 
         // Lower only the reachable functions (type inference still has full context via
         // ProgramInfo, which is built from the whole AST), then optimize each.
-        let lowered = build_ast::lower_program(&ast, &reachable, &mut self.warnings)?;
+        let (lowered, eeprom_image) = build_ast::lower_program_full(&ast, &reachable, &mut self.warnings)?;
+        if !eeprom_image.is_empty() {
+            if matches!(self.target_core, TargetCore::AVRxt | TargetCore::AVRxm | TargetCore::AVRrc) {
+                return Err("Memory Error: EEPROM variables are not supported on AVRxt/AVRxm/AVRrc architecture cores".to_string());
+            }
+            if let Some(dev) = crate::devices::lookup_device(&self.device_name) {
+                if eeprom_image.len() as u32 > dev.eeprom_size {
+                    return Err(format!(
+                        "Memory Error: EEPROM variables need {} bytes; '{}' has {} bytes of EEPROM",
+                        eeprom_image.len(),
+                        dev.name,
+                        dev.eeprom_size
+                    ));
+                }
+            }
+        }
         let ir_funcs: HashMap<String, function::IrFunction> = mid::run_program(lowered);
 
         // Allocate RAM string literals (`$str:`) in SRAM (initialized by @main at startup),
@@ -238,7 +254,24 @@ impl CodeGenerator {
         let mut str_data: HashMap<String, u16> = HashMap::new();
         let mut flash_strings: Vec<String> = Vec::new();
         let mut sram_cursor = self.sram_start;
-        let mut eeprom_cursor = 0u16;
+        // EEPROM variables occupy the start of the EEPROM, as laid out above.
+        let mut eeprom_cursor = eeprom_image.len() as u16;
+        self.eeprom_image = eeprom_image;
+        // File-scope RAM variables first, in declaration order, whether or not
+        // anything still references them after optimization (their addresses
+        // then do not depend on the optimization level).
+        for node in &ast {
+            if let ASTNode::Global { decl: Stmt::VarDecl { name, ty, .. }, .. } = node {
+                if !ty.starts_with("flash ") {
+                    let sym = build_ast::global_symbol(name, ty);
+                    if !str_data.contains_key(&sym) {
+                        let size = build_ast::decl_byte_size(ty).max(1);
+                        str_data.insert(sym, sram_cursor);
+                        sram_cursor += size;
+                    }
+                }
+            }
+        }
         let mut fn_names: Vec<&String> = ir_funcs.keys().collect();
         fn_names.sort();
         for fname in fn_names {
@@ -251,7 +284,11 @@ impl CodeGenerator {
                                 str_data.insert(name.clone(), sram_cursor);
                                 sram_cursor += content.chars().count() as u16 + 1;
                             }
-                        } else if name.starts_with("$fstr:") && !flash_strings.contains(name) {
+                        } else if let Some(addr) = build_ast::eeprom_symbol_addr(name) {
+                            str_data.insert(name.clone(), addr);
+                        } else if (name.starts_with("$fstr:") || name.starts_with("$fdata:"))
+                            && !flash_strings.contains(name)
+                        {
                             flash_strings.push(name.clone());
                         }
                     }
@@ -279,11 +316,13 @@ impl CodeGenerator {
         }
 
         // Return-address bytes a CALL leaves on the stack; the callee needs this
-        // to locate stack-passed arguments above the frame. ik8bvm stacks a
-        // 16-bit return address for every core, so 2 is the whole-toolchain
-        // convention today. Real parts with >128 KB flash (22-bit PC) push 3
-        // bytes — when ik8bvm models that, switch on flash_size here too.
-        let ret_addr_bytes = 2u8;
+        // to locate stack-passed arguments above the frame. Parts with more than
+        // 128 KB of flash (ATmega2560/2561, the larger XMEGAs) have a 22-bit PC
+        // and push three bytes; every other part pushes two.
+        let ret_addr_bytes = match crate::devices::lookup_device(&self.device_name) {
+            Some(dev) if dev.flash_size > 128 * 1024 => 3u8,
+            _ => 2u8,
+        };
 
         // Compile the whole program: callees first, each publishing the registers it
         // overwrites. (name, is_isr, sram_used, insts) streams feed identical-code folding.
@@ -296,6 +335,7 @@ impl CodeGenerator {
             &consts,
             &str_data,
             ret_addr_bytes,
+            crate::devices::eeprom_regs(&self.device_name),
         )?;
         sram_cursor = program.sram_end;
         eeprom_cursor = program.eeprom_end;
@@ -361,18 +401,34 @@ impl CodeGenerator {
 
         // Flash data section: emit each flash-resident string's bytes (NUL-terminated, packed
         // two-per-word little-endian) behind a label that the LPM byte address resolves to.
-        // Placed after all code so it is never executed; `flash str` data lives here, not SRAM.
+        // `flash str` data and flash arrays live here, not in SRAM. The section is placed
+        // right after the startup code (which never falls through into it), at the low end
+        // of the image like avr-gcc's .progmem: data pointers are 16 bits and LPM reads
+        // through Z alone, so the data must lie in the first 64 KB of flash however large
+        // the code grows (on parts with more flash, code placed after it can extend past
+        // 64 KB, where CALL/JMP still reach).
+        let body_so_far = std::mem::take(&mut self.instructions);
         for name in &flash_strings {
-            let content = name.strip_prefix("$fstr:").unwrap_or(name);
             self.emit(Pass1Inst::Label(name.clone()));
-            let mut bytes: Vec<u8> = content.chars().map(|c| c as u8).collect();
-            bytes.push(0);
+            let bytes: Vec<u8> = if name.starts_with("$fdata:") {
+                // `$fdata:<fn>:<var>:<hex bytes>`: a flash array's contents.
+                let hex = name.rsplit(':').next().unwrap_or("");
+                (0..hex.len() / 2)
+                    .map(|i| u8::from_str_radix(&hex[2 * i..2 * i + 2], 16).unwrap_or(0))
+                    .collect()
+            } else {
+                let content = name.strip_prefix("$fstr:").unwrap_or(name);
+                let mut b: Vec<u8> = content.chars().map(|c| c as u8).collect();
+                b.push(0);
+                b
+            };
             for pair in bytes.chunks(2) {
                 let lo = pair[0] as u16;
                 let hi = *pair.get(1).unwrap_or(&0) as u16;
                 self.emit(Pass1Inst::DataWord(lo | (hi << 8)));
             }
         }
+        let flash_data = std::mem::replace(&mut self.instructions, body_so_far);
 
         for name in &program.runtime {
             for inst in mrt::emit(name) {
@@ -387,6 +443,7 @@ impl CodeGenerator {
         // static data size is known.
         let body = std::mem::take(&mut self.instructions);
         self.emit_startup(&interrupt_bindings);
+        self.instructions.extend(flash_data);
         self.instructions.extend(body);
         self.validate_hardware_aliases(&ast)?;
 
@@ -422,7 +479,15 @@ pub(super) fn reachable_functions(ast: &[ASTNode]) -> HashSet<String> {
             for stmt in body {
                 collect_calls_stmt(stmt, &mut calls);
             }
-            call_map.insert(name.clone(), calls);
+            call_map.entry(name.clone()).or_default().extend(calls);
+        }
+    }
+    // File-scope initializers (`&@handler`) run as `@main` starts.
+    for node in ast {
+        if let ASTNode::Global { decl, .. } = node {
+            let mut calls = HashSet::new();
+            collect_calls_stmt(decl, &mut calls);
+            call_map.entry("@main".to_string()).or_default().extend(calls);
         }
     }
 
@@ -665,6 +730,41 @@ fn rename_label_refs(inst: &Pass1Inst, rename: &HashMap<String, String>) -> Pass
         Pass1Inst::FnAddr16(r, s) => Pass1Inst::FnAddr16(*r, map(s)),
         Pass1Inst::FlashAddr16(r, s) => Pass1Inst::FlashAddr16(*r, map(s)),
         other => other.clone(),
+    }
+}
+
+#[cfg(test)]
+mod layout_tests {
+    use crate::codegen::CodeGenerator;
+    use crate::codegen::model::Pass1Inst;
+    use crate::{devices, lexer, parser};
+
+    fn compile(src: &str) -> Vec<Pass1Inst> {
+        let toks = lexer::Lexer::new(src).tokenize().unwrap();
+        let mut p = parser::Parser::new(toks);
+        let ast = p.parse().unwrap();
+        let dev = devices::lookup_device(p.active_target.trim()).unwrap();
+        let mut cg = CodeGenerator::new();
+        cg.target_core = dev.core.clone();
+        cg.set_sram_start(dev.sram_start);
+        cg.set_device_name(dev.name);
+        cg.compile(&ast).unwrap()
+    }
+
+    #[test]
+    fn flash_data_precedes_all_code() {
+        // Flash data is read with LPM through a 16-bit Z: it goes right after the
+        // startup code, so code growing past 64 KB cannot push it out of reach.
+        let insts = compile(
+            "target atmega2560\n@main {\n    flash str $s = \"abc\"\n    flash imut $t: u8[4] = 7\n    ram mut $r: u8[1] = 0\n    *($s + 1) + $t[2] -> $r[0]\n    loop * {}\n}\n",
+        );
+        let pos = |pred: &dyn Fn(&str) -> bool| {
+            insts.iter().position(|i| matches!(i, Pass1Inst::Label(l) if pred(l))).unwrap()
+        };
+        let data = pos(&|l: &str| l.starts_with("$fstr:"));
+        let arr = pos(&|l: &str| l.starts_with("$fdata:"));
+        let main = pos(&|l: &str| l == "@main");
+        assert!(data < main && arr < main, "flash data must come before the code");
     }
 }
 

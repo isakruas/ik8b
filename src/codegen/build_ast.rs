@@ -43,6 +43,35 @@ pub struct ProgramInfo {
     /// True when `@main` is referenced anywhere besides its definition (called or
     /// address-taken), i.e. its body may run more than once per reset.
     pub main_referenced: bool,
+    /// File-scope variables, in declaration order.
+    pub globals: Vec<Global>,
+    /// EEPROM variables laid out so far (shared by every function).
+    pub eeprom: std::cell::RefCell<EepromLayout>,
+}
+
+/// The program's EEPROM variables. Each declaration gets a fixed address the
+/// first time it is lowered; its initialiser is part of the EEPROM image (the
+/// `.eep` file programmed with the chip), never stored at run time.
+#[derive(Default, Debug)]
+pub struct EepromLayout {
+    /// (function, variable) -> data symbol (`$eep:<addr>:<hex bytes>`).
+    syms: HashMap<(String, String), String>,
+    /// Initial EEPROM contents from byte 0 (gaps never occur).
+    pub image: Vec<u8>,
+}
+
+/// A file-scope variable. RAM globals live at a fixed SRAM address named by
+/// `sym` (`$glob:<name>:<bytes>`); flash globals are read-only data in program
+/// memory (`$fdata:...`). Every access is a real load or store, never cached in
+/// a register, so a value written by an ISR is seen by the next read in `@main`.
+#[derive(Clone, Debug)]
+pub struct Global {
+    pub name: String,
+    pub ty: String,
+    pub init: Expr,
+    pub is_mut: bool,
+    pub line: usize,
+    pub sym: String,
 }
 
 impl ProgramInfo {
@@ -51,6 +80,7 @@ impl ProgramInfo {
         let mut fn_params = HashMap::new();
         let mut const_ty = HashMap::new();
         let mut const_addr = HashMap::new();
+        let mut globals = Vec::new();
         for node in ast {
             match node {
                 ASTNode::Func {
@@ -70,6 +100,22 @@ impl ProgramInfo {
                     const_addr.insert(name.clone(), *value);
                 }
                 ASTNode::Isr { .. } => {}
+                ASTNode::Global { decl: Stmt::VarDecl { name, ty, expr, is_mut }, line } => {
+                    let sym = if ty.starts_with("flash ") {
+                        String::new() // filled in by `check_globals` (needs the value)
+                    } else {
+                        global_symbol(name, ty)
+                    };
+                    globals.push(Global {
+                        name: name.clone(),
+                        ty: ty.clone(),
+                        init: expr.clone(),
+                        is_mut: *is_mut,
+                        line: *line,
+                        sym,
+                    });
+                }
+                ASTNode::Global { .. } => {}
             }
         }
         let main_referenced = format!("{:?}", ast).matches("\"@main\"").count() > 1;
@@ -79,7 +125,77 @@ impl ProgramInfo {
             const_ty,
             const_addr,
             main_referenced,
+            globals,
+            eeprom: Default::default(),
         }
+    }
+
+    fn global(&self, name: &str) -> Option<&Global> {
+        self.globals.iter().find(|g| g.name == name)
+    }
+
+    /// Validates the file-scope variables and lays out flash ones.
+    fn check_globals(&mut self) -> Result<(), String> {
+        let mut seen: HashMap<String, usize> = HashMap::new();
+        let consts = self.const_addr.clone();
+        for g in &mut self.globals {
+            let at = format!("line {}", g.line);
+            if let Some(prev) = seen.insert(g.name.clone(), g.line) {
+                return Err(format!(
+                    "Semantic Error: file-scope variable '{}' is declared twice (line {} and {})",
+                    g.name, prev, g.line
+                ));
+            }
+            if g.ty.starts_with("eeprom ") {
+                return Err(format!(
+                    "Semantic Error: file-scope EEPROM variable '{}' ({}) is not supported; \
+                     EEPROM is persistent, so declare it inside a function, where its \
+                     initializer runs when the declaration is reached",
+                    g.name, at
+                ));
+            }
+            if g.ty.starts_with("str ") {
+                return Err(format!(
+                    "Semantic Error: file-scope string '{}' ({}) is not supported; use a \
+                     `u8[N]` array or declare the string inside a function",
+                    g.name, at
+                ));
+            }
+            // The initializer is a compile-time constant, or the address of a
+            // function (a dispatch table entry).
+            let ety = IrType::from_decl(&g.ty);
+            let value = const_init(&g.init, ety, &consts);
+            let fn_addr = matches!(&g.init, Expr::AddrOf(inner) if matches!(&**inner, Expr::VarRef(n) if n.starts_with('@')));
+            if value.is_none() && !fn_addr {
+                return Err(format!(
+                    "Semantic Error: the initializer of file-scope variable '{}' ({}) must be a \
+                     compile-time constant or `&@function`",
+                    g.name, at
+                ));
+            }
+            if let Some(v) = value {
+                if !g.ty.starts_with("ptr ") && !g.ty.starts_with("fn") && !literal_fits(v, ety) {
+                    return Err(format!(
+                        "Type Error: initializer {} of file-scope variable '{}' does not fit in type '{}'",
+                        v, g.name, ety
+                    ));
+                }
+            }
+            if g.ty.starts_with("flash ") {
+                let v = value.ok_or_else(|| {
+                    format!("Semantic Error: the initializer of flash variable '{}' ({}) must be a compile-time constant", g.name, at)
+                })?;
+                let count = if g.ty.contains('[') { array_count(&g.ty) } else { 1 };
+                let mut hex = String::new();
+                for _ in 0..count {
+                    for k in 0..ety.bytes() {
+                        hex.push_str(&format!("{:02X}", (v >> (8 * k)) & 0xFF));
+                    }
+                }
+                g.sym = format!("$fdata:file:{}:{}", g.name, hex);
+            }
+        }
+        Ok(())
     }
 
     fn has_function(&self, name: &str) -> bool {
@@ -113,7 +229,17 @@ pub fn lower_program(
     reachable: &HashSet<String>,
     warnings: &mut Vec<String>,
 ) -> Result<Vec<IrFunction>, String> {
-    let info = ProgramInfo::from_ast(ast);
+    lower_program_full(ast, reachable, warnings).map(|(f, _)| f)
+}
+
+/// Like [`lower_program`], and also returns the initial EEPROM image.
+pub fn lower_program_full(
+    ast: &[ASTNode],
+    reachable: &HashSet<String>,
+    warnings: &mut Vec<String>,
+) -> Result<(Vec<IrFunction>, Vec<u8>), String> {
+    let mut info = ProgramInfo::from_ast(ast);
+    info.check_globals()?;
     for node in ast {
         if let ASTNode::Const { name, ty, value } = node {
             if name.starts_with('%') {
@@ -150,10 +276,11 @@ pub fn lower_program(
                 let isr_name = format!("__isr_{}", vector);
                 out.push(lower_function(&isr_name, &[], "void", body, &info, warnings)?);
             }
-            ASTNode::Const { .. } => {}
+            ASTNode::Const { .. } | ASTNode::Global { .. } => {}
         }
     }
-    Ok(out)
+    let image = std::mem::take(&mut info.eeprom.borrow_mut().image);
+    Ok((out, image))
 }
 
 fn lower_function(
@@ -164,7 +291,22 @@ fn lower_function(
     info: &ProgramInfo,
     warnings: &mut Vec<String>,
 ) -> Result<IrFunction, String> {
+    let body = &resolve_scopes(params, body, &info.globals)?;
     let mut lo = Lower::new(name, IrType::from_decl(ret_ty), info);
+
+    // File-scope variables are visible everywhere and always memory-backed.
+    for g in &info.globals {
+        lo.var_decl.insert(g.name.clone(), g.ty.clone());
+        lo.slot_backed.insert(g.name.clone());
+        if !g.is_mut {
+            lo.immutable.insert(g.name.clone());
+        }
+        if g.ty.starts_with("flash ") {
+            lo.flash_syms.insert(g.name.clone(), g.sym.clone());
+        } else {
+            lo.global_syms.insert(g.name.clone(), g.sym.clone());
+        }
+    }
 
     // Collect declared variable types and the slot-backed set before walking the body.
     for (pn, pt) in params {
@@ -173,6 +315,13 @@ fn lower_function(
     collect_decls(body, &mut lo.var_decl);
     collect_immutable(body, &mut lo.immutable);
     collect_slot_backed(body, &lo.var_decl, &mut lo.slot_backed);
+    // An EEPROM variable always lives in the EEPROM: every access is a real
+    // EEPROM read or write.
+    for (n, t) in &lo.var_decl {
+        if t.starts_with("eeprom ") {
+            lo.slot_backed.insert(n.clone());
+        }
+    }
 
     // Entry-block ABI parameters bind to SSA variables (scalars) or stack slots.
     for (pn, pt) in params {
@@ -191,7 +340,10 @@ fn lower_function(
     }
     lo.b.seal_block(lo.b.entry());
 
-    lo.lower_block(body)?;
+    if name == "@main" {
+        lo.init_globals().map_err(|e| source_names(&e))?;
+    }
+    lo.lower_block(body).map_err(|e| source_names(&e))?;
 
     if ret_ty != "void" && !ret_ty.is_empty() && !always_returns(body) {
         lo.warnings.push(format!(
@@ -206,8 +358,172 @@ fn lower_function(
         lo.b.ret(rv);
     }
 
-    warnings.append(&mut lo.warnings);
+    warnings.extend(lo.warnings.drain(..).map(|w| source_names(&w)));
     Ok(lo.b.finalize())
+}
+
+/// Lexical scoping. Every block (function body, branch, case, loop body) is a
+/// scope; a range loop's induction variable belongs to its body. A name may be
+/// declared once per function along any path of nested scopes: redeclaring a
+/// name that is visible (a parameter, an enclosing block's variable or the
+/// loop's own induction variable) is an error, because the lowering would
+/// otherwise silently alias the two. Sibling scopes may reuse a name, even
+/// with another type; those declarations are distinct variables, so they are
+/// renamed apart here (`$x`, `$x#2`, ...) before lowering, which keys
+/// variables by name. Diagnostics map the names back with `source_names`.
+fn resolve_scopes(params: &[(String, String)], body: &[Stmt], globals: &[Global]) -> Result<Vec<Stmt>, String> {
+    struct Scopes {
+        stack: Vec<HashMap<String, (String, usize)>>,
+        count: HashMap<String, usize>,
+        line: usize,
+        /// Names declared at file scope (the outermost scope).
+        file: HashSet<String>,
+    }
+    impl Scopes {
+        fn lookup(&self, n: &str) -> Option<&(String, usize)> {
+            self.stack.iter().rev().find_map(|s| s.get(n))
+        }
+        fn declare(&mut self, n: &str) -> Result<String, String> {
+            if let Some((_, l)) = self.lookup(n) {
+                let at = if self.file.contains(n) {
+                    format!("at file scope, line {}", l)
+                } else if *l == 0 {
+                    "as a parameter".to_string()
+                } else {
+                    format!("at line {}", l)
+                };
+                return Err(format!(
+                    "Semantic Error: '{}' is already declared in this scope ({}); \
+                     an inner block cannot redeclare a visible name (line {})",
+                    n, at, self.line
+                ));
+            }
+            let k = self.count.entry(n.to_string()).or_insert(0);
+            *k += 1;
+            let unique = if *k == 1 { n.to_string() } else { format!("{}#{}", n, k) };
+            let line = self.line;
+            self.stack.last_mut().unwrap().insert(n.to_string(), (unique.clone(), line));
+            Ok(unique)
+        }
+        fn rename(&self, n: &str) -> String {
+            self.lookup(n).map_or_else(|| n.to_string(), |(u, _)| u.clone())
+        }
+        fn expr(&self, e: &Expr) -> Expr {
+            match e {
+                Expr::VarRef(n) => Expr::VarRef(self.rename(n)),
+                Expr::AddrOf(x) => Expr::AddrOf(Box::new(self.expr(x))),
+                Expr::Deref(x) => Expr::Deref(Box::new(self.expr(x))),
+                Expr::BinOp { left, op, right } => Expr::BinOp {
+                    left: Box::new(self.expr(left)),
+                    op: op.clone(),
+                    right: Box::new(self.expr(right)),
+                },
+                Expr::UnaryOp { op, expr } => Expr::UnaryOp { op: op.clone(), expr: Box::new(self.expr(expr)) },
+                Expr::Call { name, args } => {
+                    // `@$f(...)` / `@$t[](...)` name the callee variable.
+                    let name = match name.strip_prefix("@$") {
+                        Some(rest) => {
+                            let (v, idx) = match rest.strip_suffix("[]") {
+                                Some(v) => (v, "[]"),
+                                None => (rest, ""),
+                            };
+                            let r = self.rename(&format!("${}", v));
+                            format!("@{}{}", r, idx)
+                        }
+                        None => name.clone(),
+                    };
+                    Expr::Call { name, args: args.iter().map(|a| self.expr(a)).collect() }
+                }
+                other => other.clone(),
+            }
+        }
+        fn block(&mut self, stmts: &[Stmt], bind: Option<(&str, &mut String)>) -> Result<Vec<Stmt>, String> {
+            self.stack.push(HashMap::new());
+            if let Some((n, out)) = bind {
+                *out = self.declare(n)?;
+            }
+            let mut res = Vec::with_capacity(stmts.len());
+            for st in stmts {
+                res.push(self.stmt(st)?);
+            }
+            self.stack.pop();
+            Ok(res)
+        }
+        fn stmt(&mut self, st: &Stmt) -> Result<Stmt, String> {
+            Ok(match st {
+                Stmt::Line(l) => {
+                    self.line = *l;
+                    Stmt::Line(*l)
+                }
+                Stmt::VarDecl { name, ty, expr, is_mut } => {
+                    // The initializer is evaluated before the name exists.
+                    let expr = self.expr(expr);
+                    let name = self.declare(name)?;
+                    Stmt::VarDecl { name, ty: ty.clone(), expr, is_mut: *is_mut }
+                }
+                Stmt::Assign { expr, target, op } => {
+                    Stmt::Assign { expr: self.expr(expr), target: self.expr(target), op: op.clone() }
+                }
+                Stmt::LoopInfinite { body } => Stmt::LoopInfinite { body: self.block(body, None)? },
+                Stmt::LoopRange { start, end, var_name, body } => {
+                    let (start, end) = (self.expr(start), self.expr(end));
+                    let mut v = String::new();
+                    let body = self.block(body, Some((var_name, &mut v)))?;
+                    Stmt::LoopRange { start, end, var_name: v, body }
+                }
+                Stmt::Conditional { cond, then_block, else_block } => Stmt::Conditional {
+                    cond: self.expr(cond),
+                    then_block: self.block(then_block, None)?,
+                    else_block: match else_block {
+                        Some(b) => Some(self.block(b, None)?),
+                        None => None,
+                    },
+                },
+                Stmt::Switch { expr, cases, default } => {
+                    let expr = self.expr(expr);
+                    let mut cs = Vec::with_capacity(cases.len());
+                    for (k, b) in cases {
+                        cs.push((self.expr(k), self.block(b, None)?));
+                    }
+                    let default = match default {
+                        Some(b) => Some(self.block(b, None)?),
+                        None => None,
+                    };
+                    Stmt::Switch { expr, cases: cs, default }
+                }
+                Stmt::Return { val } => Stmt::Return { val: val.as_ref().map(|v| self.expr(v)) },
+                Stmt::ExprStmt { expr } => Stmt::ExprStmt { expr: self.expr(expr) },
+            })
+        }
+    }
+    let mut sc = Scopes { stack: vec![HashMap::new()], count: HashMap::new(), line: 0, file: HashSet::new() };
+    for g in globals {
+        sc.line = g.line;
+        sc.declare(&g.name)?;
+        sc.file.insert(g.name.clone());
+    }
+    sc.stack.push(HashMap::new());
+    sc.line = 0;
+    for (pn, _) in params {
+        sc.declare(pn)?;
+    }
+    sc.block(body, None)
+}
+
+/// Maps the internal names of `resolve_scopes` (`$x#2`) back to source names.
+fn source_names(msg: &str) -> String {
+    let mut out = String::with_capacity(msg.len());
+    let mut it = msg.chars().peekable();
+    while let Some(c) = it.next() {
+        if c == '#' && it.peek().map_or(false, |d| d.is_ascii_digit()) {
+            while it.peek().map_or(false, |d| d.is_ascii_digit()) {
+                it.next();
+            }
+            continue;
+        }
+        out.push(c);
+    }
+    out
 }
 
 /// Whether every path through `stmts` ends in `return` or an endless loop.
@@ -242,6 +558,13 @@ struct Lower<'a> {
     temp_id: u32,
     /// Nesting depth of loop statements at the point being lowered.
     loop_depth: u32,
+    /// Flash-resident arrays: variable name -> data symbol (`$fdata:...`)
+    /// whose bytes are emitted into the program image.
+    flash_syms: HashMap<String, String>,
+    /// RAM file-scope variables: name -> data symbol (`$glob:...`).
+    global_syms: HashMap<String, String>,
+    /// EEPROM variables: name -> data symbol (`$eep:...`).
+    eeprom_syms: HashMap<String, String>,
 }
 
 impl<'a> Lower<'a> {
@@ -260,7 +583,33 @@ impl<'a> Lower<'a> {
             warnings: Vec::new(),
             temp_id: 0,
             loop_depth: 0,
+            flash_syms: HashMap::new(),
+            global_syms: HashMap::new(),
+            eeprom_syms: HashMap::new(),
         }
+    }
+
+    /// Base address of a memory-backed variable: a flash array is a data
+    /// symbol in program memory, everything else a stack slot.
+    fn base_addr(&mut self, name: &str) -> Value {
+        if let Some(sym) = self.flash_syms.get(name).cloned() {
+            return self.b.symbol_addr(sym, IrType::Ptr { space: Space::Flash });
+        }
+        if let Some(sym) = self.global_syms.get(name).cloned() {
+            return self.b.symbol_addr(sym, IrType::Ptr { space: Space::Ram });
+        }
+        if let Some(sym) = self.eeprom_syms.get(name).cloned() {
+            return self.b.symbol_addr(sym, IrType::Ptr { space: Space::Eeprom });
+        }
+        let slot = self.ensure_slot(name);
+        let space = self.var_space(name);
+        self.b.stack_addr(slot, IrType::Ptr { space })
+    }
+
+    /// Value of a compile-time constant initializer (`5`, `-5`, `'A'`, a value
+    /// constant), as required for data placed in program memory.
+    fn const_value(&self, e: &Expr, ty: IrType) -> Option<i64> {
+        const_init(e, ty, &self.info.const_addr)
     }
 
     fn ret_ty_default(&mut self) -> Option<Value> {
@@ -353,7 +702,13 @@ impl<'a> Lower<'a> {
                 if op == "!" {
                     IrType::Bool
                 } else {
-                    self.expr_ty(expr, expected)
+                    // Arithmetic on a `bool` is byte arithmetic (as with the binary
+                    // operators): `~$b` and `-$b` are `u8` values, so a `bool` never
+                    // holds anything but 0 or 1.
+                    match self.expr_ty(expr, expected) {
+                        IrType::Bool => IrType::U8,
+                        t => t,
+                    }
                 }
             }
             Expr::Call { name, .. } => {
@@ -382,6 +737,10 @@ impl<'a> Lower<'a> {
             if let Some(decl) = self.var_decl.get(name) {
                 if decl.starts_with("str ") {
                     return IrType::U8;
+                }
+                // `$p[i]` on a pointer is `*($p + i)`: the element is the pointee.
+                if decl.starts_with("ptr ") {
+                    return self.pointee_ty(base);
                 }
                 return IrType::from_decl(decl);
             }
@@ -499,6 +858,37 @@ impl<'a> Lower<'a> {
                         return Ok(());
                     }
                 }
+                if ty.starts_with("eeprom ") {
+                    return self.declare_eeprom(name, ty, expr);
+                }
+                if ty.starts_with("flash ") && ty.contains('[') {
+                    // A flash array is read-only data in program memory: its
+                    // contents (the initializer in every element) are emitted
+                    // into the image at build time; nothing runs at run time.
+                    let ety = IrType::from_decl(ty);
+                    let count = array_count(ty);
+                    let v = self.const_value(expr, ety).ok_or_else(|| {
+                        format!(
+                            "Semantic Error: the initializer of flash array '{}' must be a compile-time constant",
+                            name
+                        )
+                    })?;
+                    if !literal_fits(v, ety) {
+                        return Err(format!(
+                            "Type Error: initializer {} of flash array '{}' does not fit in type '{}'",
+                            v, name, ety
+                        ));
+                    }
+                    let mut hex = String::new();
+                    for _ in 0..count {
+                        for k in 0..ety.bytes() {
+                            hex.push_str(&format!("{:02X}", (v >> (8 * k)) & 0xFF));
+                        }
+                    }
+                    let sym = format!("$fdata:{}:{}:{}", self.fn_name, name, hex);
+                    self.flash_syms.insert(name.clone(), sym);
+                    return Ok(());
+                }
                 if self.slot_backed.contains(name) {
                     let slot = self.ensure_slot(name);
                     if !ty.contains('[') {
@@ -609,7 +999,13 @@ impl<'a> Lower<'a> {
             let e = self.coerce_to(e, tty);
             let compound = op.strip_prefix("->").unwrap_or(op);
             let bop = bin_op(compound).ok_or_else(|| format!("unsupported compound op '{}'", op))?;
-            self.b.binary(bop, cur, e, tty)
+            if tty == IrType::Bool {
+                // `bool` arithmetic is byte arithmetic followed by a truth test.
+                let r = self.b.binary(bop, cur, e, IrType::U8);
+                self.coerce_to(r, IrType::Bool)
+            } else {
+                self.b.binary(bop, cur, e, tty)
+            }
         };
 
         match target {
@@ -618,9 +1014,8 @@ impl<'a> Lower<'a> {
                 Ok(())
             }
             Expr::VarRef(name) if self.slot_backed.contains(name) => {
-                let slot = self.ensure_slot(name);
                 let space = self.var_space(name);
-                let addr = self.b.stack_addr(slot, IrType::Ptr { space });
+                let addr = self.base_addr(name);
                 self.b.store(space, addr, rhs);
                 Ok(())
             }
@@ -638,6 +1033,7 @@ impl<'a> Lower<'a> {
             Expr::Deref(inner) => {
                 let space = self.pointer_space(inner);
                 let addr = self.lower_expr(inner, Some(IrType::Ptr { space }))?;
+                let addr = self.as_address(addr);
                 self.b.store(space, addr, rhs);
                 Ok(())
             }
@@ -654,6 +1050,12 @@ impl<'a> Lower<'a> {
         ty: &str,
         init: &Expr,
     ) -> Result<(), String> {
+        let base = self.b.stack_addr(slot, IrType::Ptr { space: Space::Ram });
+        self.fill_array(&format!("{}_{}", name, slot.0), base, ty, init)
+    }
+
+    /// Stores `init` into every element of the RAM array at `base`.
+    fn fill_array(&mut self, key: &str, base: Value, ty: &str, init: &Expr) -> Result<(), String> {
         let elem_ty = IrType::from_decl(ty);
         let count = array_count(ty);
         if count == 0 {
@@ -662,7 +1064,6 @@ impl<'a> Lower<'a> {
         let esz = elem_ty.bytes().max(1);
         let v = self.lower_expr(init, Some(elem_ty))?;
         let v = self.coerce_to(v, elem_ty);
-        let base = self.b.stack_addr(slot, IrType::Ptr { space: Space::Ram });
 
         // Small arrays: unrolled stores (cheaper than a loop's overhead).
         if count <= 4 {
@@ -681,7 +1082,7 @@ impl<'a> Lower<'a> {
 
         // Loop over byte offsets 0, esz, 2*esz, ... < count*esz.
         let ity = IrType::U16;
-        let ovar = self.b.intern_var(&format!("$arrinit_{}_{}", name, slot.0), ity);
+        let ovar = self.b.intern_var(&format!("$arrinit_{}", key), ity);
         let zero = self.b.iconst(0, ity);
         self.b.def_var(ovar, zero);
         let endv = self.b.iconst((count * esz) as i64, ity);
@@ -711,6 +1112,73 @@ impl<'a> Lower<'a> {
         self.b.seal_block(header);
         self.b.seal_block(exit);
         self.b.switch_to_block(exit);
+        Ok(())
+    }
+
+    /// Places an EEPROM variable. Its initialiser is a compile-time constant that
+    /// becomes the variable's bytes in the EEPROM image; nothing runs here, so
+    /// the value the program last wrote survives a reset or power cycle.
+    fn declare_eeprom(&mut self, name: &str, ty: &str, init: &Expr) -> Result<(), String> {
+        let key = (self.fn_name.clone(), name.to_string());
+        let existing = self.info.eeprom.borrow().syms.get(&key).cloned();
+        let sym = match existing {
+            Some(sym) => sym,
+            None => {
+                let ety = IrType::from_decl(ty);
+                let v = self.const_value(init, ety).ok_or_else(|| {
+                    format!(
+                        "Semantic Error: the initializer of EEPROM variable '{}' must be a compile-time \
+                         constant: it is the value programmed into the EEPROM with the chip (the .eep \
+                         image), not one stored when the declaration runs",
+                        name
+                    )
+                })?;
+                if !literal_fits(v, ety) {
+                    return Err(format!(
+                        "Type Error: initializer {} of EEPROM variable '{}' does not fit in type '{}'",
+                        v, name, ety
+                    ));
+                }
+                let count = if ty.contains('[') { array_count(ty) } else { 1 };
+                let mut lay = self.info.eeprom.borrow_mut();
+                let addr = lay.image.len();
+                let mut hex = String::new();
+                for _ in 0..count {
+                    for k in 0..ety.bytes().max(1) {
+                        let b = ((v >> (8 * k)) & 0xFF) as u8;
+                        lay.image.push(b);
+                        hex.push_str(&format!("{:02X}", b));
+                    }
+                }
+                let sym = format!("$eep:{}:{}", addr, hex);
+                lay.syms.insert(key, sym.clone());
+                sym
+            }
+        };
+        self.eeprom_syms.insert(name.to_string(), sym);
+        Ok(())
+    }
+
+    /// Gives every RAM file-scope variable its initial value as `@main` starts.
+    /// The startup code has already cleared their storage, so zero initializers
+    /// emit nothing unless `@main` can run again (it is called or address-taken).
+    fn init_globals(&mut self) -> Result<(), String> {
+        let globals: Vec<Global> = self.info.globals.iter().filter(|g| !g.ty.starts_with("flash ")).cloned().collect();
+        for g in globals {
+            let zero = matches!(g.init, Expr::Literal(0));
+            if zero && !self.info.main_referenced {
+                continue;
+            }
+            let base = self.base_addr(&g.name);
+            if g.ty.contains('[') {
+                self.fill_array(&format!("glob_{}", g.name), base, &g.ty, &g.init)?;
+            } else {
+                let it = IrType::from_decl(&g.ty);
+                let v = self.lower_expr(&g.init, Some(it))?;
+                let v = self.coerce_to(v, it);
+                self.b.store(Space::Ram, base, v);
+            }
+        }
         Ok(())
     }
 
@@ -961,6 +1429,12 @@ impl<'a> Lower<'a> {
                 let r = self.lower_expr(right, Some(cty))?;
                 let l = self.coerce_to(l, cty);
                 let r = self.coerce_to(r, cty);
+                // The comparison is signed exactly when the common type is: an
+                // `icmp` takes its signedness from its left operand, so give both
+                // operands the common type (`$u8 < $i8` must not compare unsigned
+                // just because the unsigned operand happens to be on the left).
+                let l = self.retype(l, cty);
+                let r = self.retype(r, cty);
                 Ok(self.b.icmp(cmp_cond(op).unwrap(), l, r))
             }
             Expr::BinOp { left, op, right } if op == "&&" || op == "||" => {
@@ -989,13 +1463,16 @@ impl<'a> Lower<'a> {
         self.temp_id += 1;
         let tmp = self.b.intern_var(&tmp_name, IrType::Bool);
 
-        let cur = self.b.current_block();
+        // The current block is not sealed here: it may be a loop header whose
+        // back edge is still to come (sealing it early drops that edge's phi
+        // operands). Its creator seals it once all predecessors are known.
         if is_and {
             self.b.branch(lhs, rhs_b, const_b);
         } else {
             self.b.branch(lhs, const_b, rhs_b);
         }
-        self.b.seal_block(cur);
+        self.b.seal_block(rhs_b);
+        self.b.seal_block(const_b);
 
         self.b.switch_to_block(rhs_b);
         let rhs = self.lower_cond(right)?;
@@ -1119,6 +1596,7 @@ impl<'a> Lower<'a> {
                 let space = self.pointer_space(inner);
                 let pointee = self.pointee_ty(inner);
                 let addr = self.lower_expr(inner, Some(IrType::Ptr { space }))?;
+                let addr = self.as_address(addr);
                 Ok(self.b.load(space, addr, pointee))
             }
             Expr::VarRef(name) => self.lower_var_ref(name),
@@ -1191,8 +1669,9 @@ impl<'a> Lower<'a> {
                 if op == "!" {
                     return self.lower_cond(e);
                 }
-                let ty = self.expr_ty(expr, expected);
+                let ty = self.expr_ty(e, expected);
                 let v = self.lower_expr(expr, Some(ty))?;
+                let v = self.coerce_to(v, ty);
                 let uop = match op.as_str() {
                     "-" => UnOp::Neg,
                     "~" => UnOp::Bnot,
@@ -1250,9 +1729,8 @@ impl<'a> Lower<'a> {
             // Arrays decay to their base address. Address-taken scalars live in a slot
             // too, but reading the variable must load the scalar value, not the slot
             // address (the address is produced only by explicit `&$var`).
-            let slot = self.ensure_slot(name);
             let space = self.var_space(name);
-            let addr = self.b.stack_addr(slot, IrType::Ptr { space });
+            let addr = self.base_addr(name);
             let is_array = self.var_decl.get(name).map_or(false, |d| d.contains('['));
             if is_array {
                 return Ok(addr);
@@ -1305,10 +1783,8 @@ impl<'a> Lower<'a> {
                         name, self.fn_name
                     ));
                 }
-                let slot = self.ensure_slot(name);
                 self.slot_backed.insert(name.clone());
-                let space = self.var_space(name);
-                Ok(self.b.stack_addr(slot, IrType::Ptr { space }))
+                Ok(self.base_addr(name))
             }
             Expr::BinOp { left, op, right } if op == "[]" => self.array_elem_addr(left, right),
             _ => Err("address-of is only supported on variables and array elements".to_string()),
@@ -1317,6 +1793,10 @@ impl<'a> Lower<'a> {
 
     fn array_space(&self, base: &Expr) -> Space {
         if let Expr::VarRef(name) = base {
+            // A pointer is indexed in the space it points into.
+            if self.var_decl.get(name).map_or(false, |d| d.starts_with("ptr ")) {
+                return self.pointer_space(base);
+            }
             return self.var_space(name);
         }
         Space::Ram
@@ -1372,16 +1852,15 @@ impl<'a> Lower<'a> {
             }
         }
 
-        // Base address: a named array is slot-backed; a pointer variable holds an address.
-        let base_addr = if self.slot_backed.contains(&name) || self.var_decl.get(&name).map_or(false, |d| d.contains('[')) {
-            let slot = self.ensure_slot(&name);
+        // Base address: a named array is slot-backed; a pointer (or string) variable
+        // holds an address, read like any other use of the variable (from its slot
+        // when its own address is taken).
+        let base_addr = if self.var_decl.get(&name).map_or(false, |d| d.contains('[')) {
             self.slot_backed.insert(name.clone());
-            let space = self.var_space(&name);
-            self.b.stack_addr(slot, IrType::Ptr { space })
+            self.base_addr(&name)
         } else {
-            // Pointer-typed variable: its value is the base address.
-            let var = self.b.intern_var(&name, IrType::U16);
-            self.b.use_var(var)
+            let v = self.lower_var_ref(&name)?;
+            self.as_address(v)
         };
 
         let idx = self.lower_expr(index, Some(IrType::U16))?;
@@ -1392,9 +1871,8 @@ impl<'a> Lower<'a> {
             let sz = self.b.iconst(elem_size as i64, IrType::U16);
             self.b.binary(BinOp::Mul, idx16, sz, IrType::U16)
         };
-        Ok(self
-            .b
-            .binary(BinOp::Add, base_addr, off, IrType::Ptr { space: self.var_space(&name) }))
+        let space = self.array_space(base);
+        Ok(self.b.binary(BinOp::Add, base_addr, off, IrType::Ptr { space }))
     }
 
     fn widen_to_u16(&mut self, v: Value) -> Value {
@@ -1411,7 +1889,9 @@ impl<'a> Lower<'a> {
     fn retype(&mut self, v: Value, ty: IrType) -> Value {
         let vt = self.b.f.value_type(v);
         let plain = |t: IrType| matches!(t, IrType::Int { frac: 0, .. });
-        if vt == ty || !plain(vt) || !plain(ty) || vt.width() != ty.width() {
+        // A `bool` (a 0/1 byte) retypes like a `u8`.
+        let src_ok = plain(vt) || vt == IrType::Bool;
+        if vt == ty || !src_ok || !plain(ty) || vt.width() != ty.width() {
             return v;
         }
         if ty.width() == Width::W8 {
@@ -1423,8 +1903,28 @@ impl<'a> Lower<'a> {
         }
     }
 
+    /// An address operand of a load or store: dereferencing an 8-bit integer
+    /// (e.g. `*@f()` where `@f` returns `u8`) reads at that value as a 16-bit
+    /// address, converted like any u8 -> u16 widening. Addresses are 16 bits
+    /// wide everywhere below the front end.
+    fn as_address(&mut self, v: Value) -> Value {
+        let vt = self.b.f.value_type(v);
+        if vt.width() == Width::W8 {
+            let w = if vt == IrType::Bool { IrType::U16 } else { IrType::Int { width: Width::W16, signed: vt.is_signed(), frac: 0 } };
+            self.coerce_to(v, w)
+        } else {
+            v
+        }
+    }
+
     fn coerce_to(&mut self, v: Value, ty: IrType) -> Value {
         let vt = self.b.f.value_type(v);
+        // Conversion to `bool` is a truth test, as in C and Rust: any nonzero
+        // value becomes 1, so a `bool` location only ever holds 0 or 1.
+        if ty == IrType::Bool && vt != IrType::Bool {
+            let zero = self.b.iconst(0, vt);
+            return self.b.icmp(Cond::Ne, v, zero);
+        }
         if vt.width() == ty.width() {
             return v;
         }
@@ -1734,6 +2234,21 @@ fn walk_addr_taken_expr(e: &Expr, out: &mut HashSet<String>) {
 /// values that do not fit in the width at all are rejected. Fixed-point types are
 /// exempt: an integer literal there is a raw-value operand (see the fixed-point
 /// mul/div note in `lower_expr`).
+/// Value of a compile-time constant initializer (`5`, `-5`, `'A'`, `1.5`, a
+/// value constant).
+fn const_init(e: &Expr, ty: IrType, consts: &HashMap<String, i32>) -> Option<i64> {
+    match e {
+        Expr::Literal(v) => Some(i64::from(*v)),
+        Expr::FloatLiteral(f) => Some((*f * f64::from(1u32 << ty.frac())).round() as i64),
+        Expr::UnaryOp { op, expr } if op == "-" => const_init(expr, ty, consts).map(|v| -v),
+        Expr::UnaryOp { op, expr } if op == "~" => const_init(expr, ty, consts).map(|v| !v),
+        Expr::VarRef(name) if !name.starts_with('$') && !name.starts_with('%') && !name.starts_with('@') => {
+            consts.get(name).map(|&v| i64::from(v))
+        }
+        _ => None,
+    }
+}
+
 fn literal_fits(v: i64, ty: IrType) -> bool {
     match ty {
         IrType::Int { width, frac: 0, .. } => {
@@ -1747,7 +2262,17 @@ fn literal_fits(v: i64, ty: IrType) -> bool {
     }
 }
 
-fn decl_byte_size(decl: &str) -> u16 {
+/// EEPROM address of an EEPROM variable's data symbol (`$eep:<addr>:<hex>`).
+pub fn eeprom_symbol_addr(sym: &str) -> Option<u16> {
+    sym.strip_prefix("$eep:")?.split(':').next()?.parse().ok()
+}
+
+/// Data symbol of a RAM file-scope variable.
+pub fn global_symbol(name: &str, ty: &str) -> String {
+    format!("$glob:{}:{}", name, decl_byte_size(ty))
+}
+
+pub fn decl_byte_size(decl: &str) -> u16 {
     let core = strip_storage(decl);
     if let Some(open) = core.find('[') {
         let base = &core[..open];
@@ -1842,6 +2367,57 @@ mod tests {
             Ok(_) => panic!("expected lowering to fail"),
             Err(err) => err,
         }
+    }
+
+    fn count_insts(f: &IrFunction, pred: impl Fn(&InstData) -> bool) -> usize {
+        f.blocks().into_iter().map(|b| f.block_insts(b).iter().filter(|&&i| pred(f.inst_data(i))).count()).sum()
+    }
+
+    #[test]
+    fn file_scope_variables_are_memory_symbols() {
+        let fs = lower_src(
+            "target atmega328p\nram mut $n: u16 = 7\n@inc() {\n    1 ->+ $n\n}\n@main {\n    @inc()\n    loop * {}\n}\n",
+        )
+        .unwrap();
+        let inc = fs.iter().find(|f| f.name == "@inc").unwrap();
+        // No stack slot: the variable is the file-scope symbol, loaded and stored.
+        assert_eq!(inc.stack_slots().count(), 0);
+        assert_eq!(count_insts(inc, |d| matches!(d, InstData::SymbolAddr(s) if s == "$glob:$n:2")), 2);
+        assert_eq!(count_insts(inc, |d| matches!(d, InstData::Load { .. })), 1);
+        assert_eq!(count_insts(inc, |d| matches!(d, InstData::Store { .. })), 1);
+        // @main gives it its initial value before its first statement.
+        let main = fs.iter().find(|f| f.name == "@main").unwrap();
+        assert_eq!(count_insts(main, |d| matches!(d, InstData::Store { .. })), 1);
+    }
+
+    #[test]
+    fn eeprom_variables_are_image_data_not_runtime_stores() {
+        let src = "target atmega328p\n@f() -> u8 {\n    eeprom mut $c: u8 = 7\n    1 ->+ $c\n    return $c\n}\n@main {\n    eeprom mut $w: u16[2] = 0x0102\n    ram mut $x: u8 = @f()\n    loop * {}\n}\n";
+        let toks = Lexer::new(src).tokenize().unwrap();
+        let ast = Parser::new(toks).parse().unwrap();
+        let (fs, image) = lower_program_full(&ast, &all_function_names(&ast), &mut Vec::new()).unwrap();
+        // Laid out in lowering order: @f's counter, then @main's array.
+        assert_eq!(image, vec![7, 0x02, 0x01, 0x02, 0x01]);
+        let f = fs.iter().find(|f| f.name == "@f").unwrap();
+        // One read-modify-write; the declaration itself stores nothing.
+        assert_eq!(count_insts(f, |d| matches!(d, InstData::Store { space: Space::Eeprom, .. })), 1);
+        assert_eq!(count_insts(f, |d| matches!(d, InstData::Load { space: Space::Eeprom, .. })), 2);
+        let e = lower_err("target atmega328p\n@main {\n    ram mut $a: u8 = 1\n    eeprom mut $c: u8 = $a\n    loop * {}\n}\n");
+        assert!(e.contains("EEPROM variable '$c' must be a compile-time"), "{}", e);
+    }
+
+    #[test]
+    fn rejects_bad_file_scope_variables() {
+        let e = lower_err("target atmega328p\nram mut $n: u8 = 1\n@main {\n    ram mut $n: u8 = 2\n    loop * {}\n}\n");
+        assert!(e.contains("already declared in this scope (at file scope, line 2)"), "{}", e);
+        let e = lower_err("target atmega328p\nram mut $n: u8 = 1\n@f($n: u8) {\n}\n@main {\n    loop * {}\n}\n");
+        assert!(e.contains("at file scope, line 2"), "{}", e);
+        let e = lower_err("target atmega328p\nram mut $n: u8 = 1\nram mut $n: u8 = 2\n@main {\n    loop * {}\n}\n");
+        assert!(e.contains("declared twice"), "{}", e);
+        let e = lower_err("target atmega328p\nram mut $n: u8 = 300\n@main {\n    loop * {}\n}\n");
+        assert!(e.contains("does not fit"), "{}", e);
+        let e = lower_err("target atmega328p\nram str $s = \"hi\"\n@main {\n    loop * {}\n}\n");
+        assert!(e.contains("file-scope string"), "{}", e);
     }
 
     #[test]

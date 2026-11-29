@@ -122,4 +122,7 @@ pub struct CodeGenerator {
     pub listing: String,
     /// Clear all of SRAM at startup instead of only the compiler's static data.
     pub zero_all_sram: bool,
+    /// Initial EEPROM contents (from byte 0) defined by the program's EEPROM
+    /// variables; written next to the HEX as an `.eep` image.
+    pub eeprom_image: Vec<u8>,
 }

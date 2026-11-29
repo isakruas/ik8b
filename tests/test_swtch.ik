@@ -44,7 +44,37 @@
     ram imut $top: u16 = &$stk[47]
     ($entry & 0xFF) -> $stk[47]    # return-address low byte (higher address)
     ($entry / 256) -> $stk[46]     # return-address high byte (lower address)
-    ram imut $new_sp: u16 = $top - 2
+    0 -> $stk[45]                  # bits 21..16 on parts with a 22-bit PC
+    # Parts with more than 128 KB of flash have a 22-bit PC: RET pops three
+    # bytes there (the extra, most significant one at the lowest address).
+    ram mut $ret_bytes: u16 = 2
+    ? target == atmega2560 { 3 -> $ret_bytes }
+    ? target == atmega2561 { 3 -> $ret_bytes }
+    ? target == atmega2564rfr2 { 3 -> $ret_bytes }
+    ? target == atmega256rfr2 { 3 -> $ret_bytes }
+    ? target == atxmega128a1 { 3 -> $ret_bytes }
+    ? target == atxmega128a1u { 3 -> $ret_bytes }
+    ? target == atxmega128a3 { 3 -> $ret_bytes }
+    ? target == atxmega128a3u { 3 -> $ret_bytes }
+    ? target == atxmega128a4u { 3 -> $ret_bytes }
+    ? target == atxmega128b1 { 3 -> $ret_bytes }
+    ? target == atxmega128b3 { 3 -> $ret_bytes }
+    ? target == atxmega128c3 { 3 -> $ret_bytes }
+    ? target == atxmega128d3 { 3 -> $ret_bytes }
+    ? target == atxmega128d4 { 3 -> $ret_bytes }
+    ? target == atxmega192a3 { 3 -> $ret_bytes }
+    ? target == atxmega192a3u { 3 -> $ret_bytes }
+    ? target == atxmega192c3 { 3 -> $ret_bytes }
+    ? target == atxmega192d3 { 3 -> $ret_bytes }
+    ? target == atxmega256a3 { 3 -> $ret_bytes }
+    ? target == atxmega256a3b { 3 -> $ret_bytes }
+    ? target == atxmega256a3bu { 3 -> $ret_bytes }
+    ? target == atxmega256a3u { 3 -> $ret_bytes }
+    ? target == atxmega256c3 { 3 -> $ret_bytes }
+    ? target == atxmega256d3 { 3 -> $ret_bytes }
+    ? target == atxmega384c3 { 3 -> $ret_bytes }
+    ? target == atxmega384d3 { 3 -> $ret_bytes }
+    ram imut $new_sp: u16 = $top - $ret_bytes
 
     # Switch. On success this never returns here.
     @swtch(&$old_sp, $new_sp)

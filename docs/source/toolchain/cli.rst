@@ -32,7 +32,9 @@ Give the compiler a source file. The device is taken from the file's mandatory
    ./ik8b build blink.ik -o blink.hex
 
 ``-o <out.hex>``
-   Path of the Intel HEX output. Defaults to ``out.hex`` if omitted.
+   Path of the Intel HEX output. Defaults to ``out.hex`` if omitted. When the
+   program declares EEPROM variables, their initial values are also written to
+   ``<out>.eep`` (see `Output format`_).
 
 ``-O0``, ``-O1``, ``-O2``, ``-O3``
    Optimization level. ``-O1`` runs scalar cleanup, whole-program inlining of
@@ -94,6 +96,11 @@ Both share one set of **simulation options**:
    Inject interrupt vector ``V`` — at startup, once at instruction ``STEP``, or
    every ``N`` instructions — to exercise ISR handling.
 
+``--eeprom <file.eep>``
+   Preload the EEPROM from an Intel HEX image (``sim`` only; ``run`` loads the
+   image of the program it just built). Without it the EEPROM reads as erased
+   (``0xFF``).
+
 The standalone ``ik8bvm`` simulator binary accepts the **same** subcommands and
 options (``ik8bvm run <file.hex> --mcu <device> ...``, ``ik8bvm devices``).
 
@@ -139,6 +146,14 @@ The output is standard **Intel HEX** describing AVR-8 instruction words, ready
 for any programmer (``avrdude``, a serial bootloader, a hardware ISP, or the
 bundled AVR virtual machine used by the test suite). The compiler emits no ELF,
 no map file, and links nothing — the HEX is complete and self-contained.
+
+A program with EEPROM variables also gets an **EEPROM image**, ``<out>.eep``
+(Intel HEX, addresses counted from EEPROM byte 0), holding their initial
+values. Program it together with the flash, for example
+``avrdude ... -U flash:w:out.hex:i -U eeprom:w:out.eep:i``. The program never
+writes these initial values itself, so whatever it stores later survives a
+reset or power cycle. A stale ``.eep`` from an earlier build is removed when
+the program no longer has EEPROM variables.
 
 Build and test targets
 ======================

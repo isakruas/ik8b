@@ -975,13 +975,24 @@ fn wdeg(nodes: &[Node], n: u32, removed: &[bool]) -> u32 {
     s
 }
 
+/// How many of a `me`-kind node's color choices one `other`-kind neighbor blocks.
+fn edge_weight(me: Kind, other: Kind) -> u32 {
+    match (me, other) {
+        (Kind::Byte, Kind::Word) => 2,
+        _ => 1,
+    }
+}
+
 const PREF_ORDER: [u8; 30] = [
     24, 25, 22, 23, 20, 21, 18, 19, 26, 27, 30, 31, 16, 17, 28, 29, 15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2,
 ];
 
 fn color_graph(nodes: &mut Vec<Node>, dirty_in: u32, to_spill: &mut Vec<u32>) -> Vec<Option<u8>> {
     let nv = nodes.len();
+    // Weighted degrees (`wdeg` with nothing removed), kept current through the
+    // merges below so each test is O(1) instead of a walk over the neighbors.
     let none_removed = vec![false; nv];
+    let mut wd: Vec<u32> = (0..nv as u32).map(|n| wdeg(nodes, n, &none_removed)).collect();
 
     // ---- conservative coalescing ----
     let mut all_moves: Vec<(u32, u32, f64)> = Vec::new();
@@ -1017,23 +1028,19 @@ fn color_graph(nodes: &mut Vec<Node>, dirty_in: u32, to_spill: &mut Vec<u32>) ->
             let mut sig = 0u32;
             for &m in &merged {
                 let mn = &nodes[m as usize];
-                if wdeg(nodes, m, &none_removed) >= capacity(mn) {
-                    sig += match (kind, mn.kind) {
-                        (Kind::Byte, Kind::Word) => 2,
-                        _ => 1,
-                    };
+                if wd[m as usize] >= capacity(mn) {
+                    sig += edge_weight(kind, mn.kind);
                 }
             }
             // George: every neighbor of b already interferes with a or is
             // insignificant (and vice versa).
-            let george = |x: u32, y: u32, nodes: &Vec<Node>| -> bool {
+            let george = |x: u32, y: u32, nodes: &Vec<Node>, wd: &Vec<u32>| -> bool {
                 nodes[x as usize].adj.iter().all(|&t| {
-                    nodes[y as usize].adj.contains(&t)
-                        || wdeg(nodes, t, &none_removed) < capacity(&nodes[t as usize])
+                    nodes[y as usize].adj.contains(&t) || wd[t as usize] < capacity(&nodes[t as usize])
                 })
             };
             let same_class = nodes[a as usize].allowed == nodes[b as usize].allowed;
-            let ok = sig < k || (same_class && (george(a, b, nodes) || george(b, a, nodes)));
+            let ok = sig < k || (same_class && (george(a, b, nodes, &wd) || george(b, a, nodes, &wd)));
             // A spill temporary must stay tiny: merging it with an ordinary value
             // would make that whole value unspillable.
             if !ok || nodes[a as usize].pinned != nodes[b as usize].pinned {
@@ -1043,10 +1050,16 @@ fn color_graph(nodes: &mut Vec<Node>, dirty_in: u32, to_spill: &mut Vec<u32>) ->
             let badj: Vec<u32> = nodes[b as usize].adj.iter().copied().collect();
             for t in badj {
                 nodes[t as usize].adj.remove(&b);
-                nodes[t as usize].adj.insert(a);
-                nodes[a as usize].adj.insert(t);
+                if nodes[t as usize].adj.insert(a) {
+                    nodes[a as usize].adj.insert(t);
+                    wd[a as usize] += edge_weight(kind, nodes[t as usize].kind);
+                } else {
+                    // t now sees one neighbor (a) where it saw two (a and b).
+                    wd[t as usize] -= edge_weight(nodes[t as usize].kind, kind);
+                }
             }
             nodes[b as usize].adj.clear();
+            wd[b as usize] = 0;
             nodes[b as usize].alias = a;
             nodes[a as usize].allowed = allowed;
             let bc = nodes[b as usize].cost;
@@ -1074,14 +1087,21 @@ fn color_graph(nodes: &mut Vec<Node>, dirty_in: u32, to_spill: &mut Vec<u32>) ->
             removed[n] = true;
         }
     }
+    // `wd` now tracks the degree among nodes not yet removed.
+    let remove = |n: u32, removed: &mut Vec<bool>, wd: &mut Vec<u32>, nodes: &Vec<Node>| {
+        removed[n as usize] = true;
+        let k = nodes[n as usize].kind;
+        for &m in &nodes[n as usize].adj {
+            if !removed[m as usize] {
+                wd[m as usize] -= edge_weight(nodes[m as usize].kind, k);
+            }
+        }
+    };
     while !pending.is_empty() {
-        if let Some(pos) = pending
-            .iter()
-            .position(|&n| wdeg(nodes, n, &removed) < capacity(&nodes[n as usize]))
-        {
+        if let Some(pos) = pending.iter().position(|&n| wd[n as usize] < capacity(&nodes[n as usize])) {
             let n = pending.swap_remove(pos);
             stack.push(n);
-            removed[n as usize] = true;
+            remove(n, &mut removed, &mut wd, nodes);
             continue;
         }
         // Potential spill: cheapest per blocked degree; never a pinned temp
@@ -1090,7 +1110,7 @@ fn color_graph(nodes: &mut Vec<Node>, dirty_in: u32, to_spill: &mut Vec<u32>) ->
         let mut best_metric = f64::INFINITY;
         for (i, &n) in pending.iter().enumerate() {
             let nd = &nodes[n as usize];
-            let deg = wdeg(nodes, n, &removed).max(1) as f64;
+            let deg = wd[n as usize].max(1) as f64;
             let metric = if nd.pinned { 1e30 } else { nd.cost / deg };
             if metric < best_metric {
                 best_metric = metric;
@@ -1099,7 +1119,7 @@ fn color_graph(nodes: &mut Vec<Node>, dirty_in: u32, to_spill: &mut Vec<u32>) ->
         }
         let n = pending.swap_remove(best);
         stack.push(n);
-        removed[n as usize] = true;
+        remove(n, &mut removed, &mut wd, nodes);
     }
 
     // ---- select ----
