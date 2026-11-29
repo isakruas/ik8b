@@ -11,8 +11,8 @@ Synopsis
 
 .. code-block:: text
 
-   ./ik8b build <file.ik> [-o <out.hex>] [--emit <hex|ir>] [--report]
-   ./ik8b run   <file.ik> [-o <out.hex>] [--report] [<sim options>]
+   ./ik8b build <file.ik> [-o <out.hex>] [-O0|-O1|-O2] [--emit <hex|ir|asm>] [--report]
+   ./ik8b run   <file.ik> [-o <out.hex>] [-O0|-O1|-O2] [--report] [<sim options>]
    ./ik8b sim   <file.hex> --mcu <device> [<sim options>]
    ./ik8b devices
    ./ik8b info
@@ -34,10 +34,18 @@ Give the compiler a source file. The device is taken from the file's mandatory
 ``-o <out.hex>``
    Path of the Intel HEX output. Defaults to ``out.hex`` if omitted.
 
-``--emit <hex|ir>``
+``-O0``, ``-O1``, ``-O2``
+   Optimization level. ``-O2`` (the default) runs the whole optimizer: scalar
+   cleanup, whole-program inlining and the loop passes (rotation, induction
+   variable strength reduction, invariant hoisting). ``-O1`` keeps the scalar
+   cleanup only, and ``-O0`` keeps just basic constant folding. Every level goes
+   through the same register allocator.
+
+``--emit <hex|ir|asm>``
    What to produce: ``hex`` (the default) writes the Intel HEX image to ``-o``;
-   ``ir`` prints the SSA intermediate representation to standard output and
-   writes no HEX (useful for development and snapshot tests).
+   ``ir`` prints the SSA intermediate representation and ``asm`` the final
+   AVR assembly to standard output, and neither writes a HEX (useful for
+   development, inspecting code quality and snapshot tests).
 
 ``--report``
    Print a build summary covering Program (Flash), SRAM, EEPROM, and register

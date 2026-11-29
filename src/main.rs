@@ -42,7 +42,8 @@ fn print_help(program: &str) {
     println!();
     println!("Build options (build, run):");
     println!("  -o <out.hex>           Output Intel HEX path (default: out.hex)");
-    println!("  --emit <hex|ir>        Output kind: hex (default) or SSA ir");
+    println!("  -O0 | -O1 | -O2        Optimization level (default: -O2)");
+    println!("  --emit <hex|ir|asm>    Output kind: hex (default), SSA ir or AVR asm");
     println!("  --report               Print a memory-usage report (SRAM_BYTES=<n> first)");
     println!();
     println!("Simulation options (run, sim):");
