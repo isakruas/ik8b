@@ -1519,8 +1519,8 @@ impl<'a> Lower<'a> {
         };
         if self.narrow_warned.insert(desc.clone()) {
             self.warnings.push(format!(
-                "implicit narrowing from {} to {} in assignment to '{}' in function '{}'; the value is truncated (mask with `& 0xFF` or shift to state the intent)",
-                sty, tty, desc, self.fn_name
+                "implicit narrowing from {} to {} in assignment to '{}' in function '{}'; the value is truncated (state the intent with a typed declaration `ram imut $x: {} = ...`, a mask `& 0xFF`, or a division `/ 256`)",
+                sty, tty, desc, self.fn_name, tty
             ));
         }
     }
