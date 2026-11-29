@@ -527,6 +527,7 @@ impl<'a> Lower<'a> {
                     // (e.g. `ram $x: u8 = <u16>` truncates), matching assignment.
                     let v = self.lower_expr(expr, Some(it))?;
                     let v = self.coerce_to(v, it);
+                    let v = self.retype(v, it);
                     let var = self.b.intern_var(name, it);
                     self.b.def_var(var, v);
                 }
@@ -599,7 +600,8 @@ impl<'a> Lower<'a> {
         // Compound assignment: target = target <op> expr.
         let rhs = if op == "->" {
             let r = self.lower_expr(expr, Some(tty))?;
-            self.coerce_to(r, tty)
+            let r = self.coerce_to(r, tty);
+            self.retype(r, tty)
         } else {
             let cur = self.lower_expr(target, Some(tty))?;
             let cur = self.coerce_to(cur, tty);
@@ -762,6 +764,29 @@ impl<'a> Lower<'a> {
         self.var_decl.insert(var_name.to_string(), "u16".to_string());
         let var = self.b.intern_var(var_name, ity);
 
+        // -O3: fully unroll short loops with constant bounds and a small body.
+        if let Some((lo, hi)) = self.unroll_bounds(start, end, body) {
+            self.loop_depth += 1;
+            for k in lo..hi {
+                let kv = self.b.iconst(k, ity);
+                self.b.def_var(var, kv);
+                let r = self.lower_block(body);
+                if r.is_err() {
+                    self.loop_depth -= 1;
+                    return r;
+                }
+                if self.b.is_filled(self.b.current_block()) {
+                    // The body returned unconditionally: later iterations never run.
+                    let dead = self.b.create_block();
+                    self.b.seal_block(dead);
+                    self.b.switch_to_block(dead);
+                    break;
+                }
+            }
+            self.loop_depth -= 1;
+            return Ok(());
+        }
+
         let s = self.lower_expr(start, Some(ity))?;
         let s = self.coerce_to(s, ity);
         self.b.def_var(var, s);
@@ -799,6 +824,54 @@ impl<'a> Lower<'a> {
         self.b.seal_block(exit);
         self.b.switch_to_block(exit);
         Ok(())
+    }
+
+    /// Constant bounds of a range loop worth unrolling at `-O3`: at most
+    /// `UNROLL_MAX_TRIPS` iterations, no nested loop, and a body small enough that
+    /// the unrolled copy stays under `UNROLL_MAX_STMTS` statements.
+    fn unroll_bounds(&self, start: &Expr, end: &Expr, body: &[Stmt]) -> Option<(i64, i64)> {
+        const UNROLL_MAX_TRIPS: i64 = 8;
+        const UNROLL_MAX_STMTS: i64 = 64;
+        if super::mid::OPT_LEVEL.load(std::sync::atomic::Ordering::Relaxed) < 3 {
+            return None;
+        }
+        let (Expr::Literal(lo), Expr::Literal(hi)) = (start, end) else { return None };
+        let (lo, hi) = (*lo as i64, *hi as i64);
+        if hi <= lo || hi - lo > UNROLL_MAX_TRIPS || lo < 0 {
+            return None;
+        }
+        fn count(stmts: &[Stmt]) -> Option<i64> {
+            let mut n = 0;
+            for st in stmts {
+                n += match st {
+                    Stmt::LoopRange { .. } | Stmt::LoopInfinite { .. } => return None,
+                    Stmt::Line(_) => 0,
+                    Stmt::Conditional { then_block, else_block, .. } => {
+                        1 + count(then_block)? + match else_block {
+                            Some(e) => count(e)?,
+                            None => 0,
+                        }
+                    }
+                    Stmt::Switch { cases, default, .. } => {
+                        let mut c = 1;
+                        for (_, b) in cases {
+                            c += count(b)?;
+                        }
+                        if let Some(d) = default {
+                            c += count(d)?;
+                        }
+                        c
+                    }
+                    _ => 1,
+                };
+            }
+            Some(n)
+        }
+        let n = count(body)?;
+        if n * (hi - lo) > UNROLL_MAX_STMTS {
+            return None;
+        }
+        Some((lo, hi))
     }
 
     fn lower_loop_infinite(&mut self, body: &[Stmt]) -> Result<(), String> {
@@ -1332,6 +1405,24 @@ impl<'a> Lower<'a> {
     /// binary op or comparison whose operands must share a width (e.g. a u16 loop
     /// induction variable compared against a u8 bound). Widening sign-extends signed
     /// sources and zero-extends unsigned ones; narrowing truncates.
+    /// Gives a same-width value the signedness of the location it is stored in, so a
+    /// later widening, comparison or division sees the declared type (an `i8`
+    /// expression stored in a `u8` variable zero-extends afterwards, not sign-extends).
+    fn retype(&mut self, v: Value, ty: IrType) -> Value {
+        let vt = self.b.f.value_type(v);
+        let plain = |t: IrType| matches!(t, IrType::Int { frac: 0, .. });
+        if vt == ty || !plain(vt) || !plain(ty) || vt.width() != ty.width() {
+            return v;
+        }
+        if ty.width() == Width::W8 {
+            let w = self.b.cast(CastOp::Zext, v, IrType::U16);
+            self.b.cast(CastOp::Trunc, w, ty)
+        } else {
+            let z = self.b.iconst(0, ty);
+            self.b.binary(BinOp::Xor, v, z, ty)
+        }
+    }
+
     fn coerce_to(&mut self, v: Value, ty: IrType) -> Value {
         let vt = self.b.f.value_type(v);
         if vt.width() == ty.width() {
