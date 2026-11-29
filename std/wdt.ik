@@ -2128,6 +2128,9 @@ import std/atomic
         @atomic_end($s)
     } : {
         ram imut $s: u8 = @atomic_start()
+        # Restart the count first: the 0x18 write selects the shortest
+        # timeout (WDP = 0), which an older count may already exceed.
+        @wdr()
         0x18 -> %WDT_CTRL_REG
         $prescaler | 0x08 -> %WDT_CTRL_REG
         @atomic_end($s)
@@ -2141,6 +2144,9 @@ import std/atomic
         @atomic_end($s)
     } : {
         ram imut $s: u8 = @atomic_start()
+        # Restart the count first: the 0x18 write selects the shortest
+        # timeout (WDP = 0), which an older count may already exceed.
+        @wdr()
         0x18 -> %WDT_CTRL_REG
         0x00 -> %WDT_CTRL_REG
         @atomic_end($s)
