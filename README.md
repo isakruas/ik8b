@@ -39,7 +39,7 @@ its target, e.g. `target atmega328p`.
 
 ### Commands
 ```bash
-./ik8b build <file.ik> [-o <out.hex>] [-O0|-O1|-O2|-O3] [--emit <hex|ir|asm>] [--report]
+./ik8b build <file.ik> [-o <out.hex>] [-O0|-O1|-O2|-O3|-Os] [--emit <hex|ir|asm>] [--report]
 ./ik8b run   <file.ik>                   # compile, then simulate
 ./ik8b sim   <file.hex> --mcu <device>   # simulate an existing HEX
 ./ik8b devices                           # list supported targets

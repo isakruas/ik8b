@@ -406,6 +406,15 @@ pub fn finish(mf: &mut MFunc, alloc: &Allocation, env: &FinishEnv) -> Finished {
 
     // Expand stack-argument base addresses now that the push count is known.
     let extra = pushes + env.frame_size + env.ret_addr_bytes as u16 + 1;
+    // Size mode: several returns share one copy of the epilogue.
+    let n_ret = mf.insts.iter().filter(|i| matches!(i, MI::Ret { .. } | MI::Reti)).count();
+    let shared: Option<(L, bool)> = if super::mid::size_mode() && post.len() >= 2 && n_ret >= 2 {
+        let reti = mf.insts.iter().any(|i| matches!(i, MI::Reti));
+        Some((mf.new_label(), reti))
+    } else {
+        None
+    };
+    let mut ret_uses: Vec<u8> = Vec::new();
     let old = std::mem::take(&mut mf.insts);
     let mut out: Vec<MI> = Vec::with_capacity(old.len() + pre.len() + post.len());
     let mut first_label_done = false;
@@ -428,6 +437,15 @@ pub fn finish(mf: &mut MFunc, alloc: &Allocation, env: &FinishEnv) -> Finished {
                     out.push(MI::RI(OpI::Sbci, B::r(b[1]), (k >> 8) as u8));
                 }
             }
+            MI::Ret { uses } if shared.is_some() => {
+                for u in uses {
+                    if !ret_uses.contains(&u) {
+                        ret_uses.push(u);
+                    }
+                }
+                out.push(MI::Jmp(shared.unwrap().0));
+            }
+            MI::Reti if shared.is_some() => out.push(MI::Jmp(shared.unwrap().0)),
             MI::Ret { uses } => {
                 out.extend(post.iter().cloned());
                 out.push(MI::Ret { uses });
@@ -438,6 +456,11 @@ pub fn finish(mf: &mut MFunc, alloc: &Allocation, env: &FinishEnv) -> Finished {
             }
             other => out.push(other),
         }
+    }
+    if let Some((l, reti)) = shared {
+        out.push(MI::Label(l));
+        out.extend(post.iter().cloned());
+        out.push(if reti { MI::Reti } else { MI::Ret { uses: ret_uses } });
     }
     mf.insts = out;
 

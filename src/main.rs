@@ -43,6 +43,8 @@ fn print_help(program: &str) {
     println!("Build options (build, run):");
     println!("  -o <out.hex>           Output Intel HEX path (default: out.hex)");
     println!("  -O0 | -O1 | -O2 | -O3  Optimization level (default: -O2; -O3 favours speed over size)");
+    println!("  -Os                    Optimize for size: -O2 without path threading or unrolling,\n                         one shared epilogue per function. A build");
+    println!("                         that does not fit the part's flash is retried this way");
     println!("  --emit <hex|ir|asm>    Output kind: hex (default), SSA ir or AVR asm");
     println!("  --report               Print a memory-usage report (SRAM_BYTES=<n> first)");
     println!();
@@ -375,6 +377,11 @@ fn parse_compile_args(args: &[String], start: usize) -> Result<CompileOpts, Stri
             "-O0" | "-O1" | "-O2" | "-O3" => {
                 let lvl = args[idx].as_bytes()[2] - b'0';
                 codegen::mid::OPT_LEVEL.store(lvl, std::sync::atomic::Ordering::Relaxed);
+                codegen::mid::SIZE_MODE.store(false, std::sync::atomic::Ordering::Relaxed);
+            }
+            "-Os" => {
+                codegen::mid::OPT_LEVEL.store(2, std::sync::atomic::Ordering::Relaxed);
+                codegen::mid::SIZE_MODE.store(true, std::sync::atomic::Ordering::Relaxed);
             }
             "--emit" => {
                 idx += 1;
@@ -566,32 +573,7 @@ fn run_compile(opts: CompileOpts) -> ! {
     let target_core = device.core.clone();
     let sram_start = device.sram_start;
 
-    // 3. Code Generator
-    let mut codegen = codegen::CodeGenerator::new();
-    codegen.target_core = target_core;
-    codegen.set_sram_start(sram_start);
-    codegen.set_device_name(device.name);
-    let insts = match codegen.compile(&ast) {
-        Ok(i) => {
-            for w in &codegen.warnings {
-                eprintln!("Warning: {}", w);
-            }
-            i
-        }
-        Err(e) => {
-            for w in &codegen.warnings {
-                eprintln!("Warning: {}", w);
-            }
-            eprintln!("Compilation Error: {}", e);
-            process::exit(1);
-        }
-    };
-    if emit == Emit::Asm {
-        print!("{}", codegen.listing);
-        process::exit(0);
-    }
-    
-    // 4. Resolve Labels
+    // 3. Code Generator, 4. Resolve Labels
     // A `boot <addr>` program is located at the Boot Loader Section start.
     let boot_origin_bytes: u32 = parser.boot_origin.unwrap_or(0);
     if let Some(addr) = parser.boot_origin {
@@ -603,21 +585,64 @@ fn run_compile(opts: CompileOpts) -> ! {
             process::exit(1);
         }
     }
-    let assembled =
-        codegen::resolve_labels_for(&insts, (boot_origin_bytes / 2) as i64, device.flash_size / 2);
-    let opcodes = match assembled {
-        Ok(opcodes) => opcodes,
-        Err(e) => {
-            eprintln!("Assembly Error: {}", e);
-            process::exit(1);
+    let build_once = || -> (codegen::CodeGenerator, Vec<u16>) {
+        let mut codegen = codegen::CodeGenerator::new();
+        codegen.target_core = target_core.clone();
+        codegen.set_sram_start(sram_start);
+        codegen.set_device_name(device.name);
+        let insts = match codegen.compile(&ast) {
+            Ok(i) => i,
+            Err(e) => {
+                for w in &codegen.warnings {
+                    eprintln!("Warning: {}", w);
+                }
+                eprintln!("Compilation Error: {}", e);
+                process::exit(1);
+            }
+        };
+        if emit == Emit::Asm {
+            print!("{}", codegen.listing);
+            process::exit(0);
+        }
+        let assembled =
+            codegen::resolve_labels_for(&insts, (boot_origin_bytes / 2) as i64, device.flash_size / 2);
+        match assembled {
+            Ok(opcodes) => (codegen, opcodes),
+            Err(e) => {
+                eprintln!("Assembly Error: {}", e);
+                process::exit(1);
+            }
         }
     };
-    
+    let fits = |opcodes: &Vec<u16>| {
+        device.flash_size == 0 || boot_origin_bytes + opcodes.len() as u32 * 2 <= device.flash_size
+    };
+    let (mut codegen, mut opcodes) = build_once();
+    // A build that does not fit the part's flash is retried in size mode (the
+    // -O2 pipeline without path threading, unrolling and the larger inliner)
+    // before it is refused.
+    if !fits(&opcodes) && !codegen::mid::size_mode() {
+        let speed_bytes = opcodes.len() as u32 * 2;
+        codegen::mid::SIZE_MODE.store(true, std::sync::atomic::Ordering::Relaxed);
+        let (c2, o2) = build_once();
+        if fits(&o2) {
+            eprintln!(
+                "Note: built for size (-Os): the speed-optimized build needs {} bytes of flash; '{}' has {} bytes",
+                speed_bytes, device.name, device.flash_size
+            );
+        }
+        codegen = c2;
+        opcodes = o2;
+    }
+    for w in &codegen.warnings {
+        eprintln!("Warning: {}", w);
+    }
+
     // 4b. Device memory-budget check + usage report.
     let prog_bytes = opcodes.len() as u32 * 2;
     // An image that does not fit the part's flash cannot be programmed (and on
     // parts up to 8 KB, wrapping RJMP/RCALL offsets would hide the overflow).
-    if device.flash_size > 0 && boot_origin_bytes + prog_bytes > device.flash_size {
+    if !fits(&opcodes) {
         eprintln!(
             "Compilation Error: Memory Error: the program needs {} bytes of flash{}; '{}' has {} bytes",
             prog_bytes,

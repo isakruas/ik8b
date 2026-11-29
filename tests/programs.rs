@@ -28,7 +28,7 @@ use std::sync::{Arc, Mutex};
 
 /// One part per core family, plus the 22-bit-PC and no-MUL classics.
 const PARTS: &[&str] = &["atmega328p", "atmega2560", "attiny85", "atxmega128a1", "avr128da48", "attiny10"];
-const LEVELS: &[&str] = &["-O0", "-O2", "-O3"];
+const LEVELS: &[&str] = &["-O0", "-O2", "-O3", "-Os"];
 
 fn programs(dir: &Path, out: &mut Vec<PathBuf>) {
     let mut entries: Vec<PathBuf> = std::fs::read_dir(dir).unwrap().map(|e| e.unwrap().path()).collect();
@@ -197,7 +197,7 @@ const %M16: u16 = 0x{m2:04X}
 ",
             m2 = m + 2
         );
-        failures.extend(run_source(&root, &scratch, &format!("hwregs-{}", part), &src, &["-O0", "-O1", "-O2", "-O3"]));
+        failures.extend(run_source(&root, &scratch, &format!("hwregs-{}", part), &src, &["-O0", "-O1", "-O2", "-O3", "-Os"]));
     }
     std::fs::remove_dir_all(&scratch).ok();
     assert!(failures.is_empty(), "{} failing runs:\n{}", failures.len(), failures.join("\n"));
@@ -221,7 +221,7 @@ fn interrupt_programs_pass() {
     for f in &files {
         let src = std::fs::read_to_string(f).unwrap();
         let tag = format!("irq-{}", f.file_stem().unwrap().to_string_lossy());
-        failures.extend(run_source(&root, &scratch, &tag, &src, &["-O0", "-O1", "-O2", "-O3"]));
+        failures.extend(run_source(&root, &scratch, &tag, &src, &["-O0", "-O1", "-O2", "-O3", "-Os"]));
     }
     std::fs::remove_dir_all(&scratch).ok();
     assert!(failures.is_empty(), "{} failing runs:\n{}", failures.len(), failures.join("\n"));
