@@ -1,0 +1,12 @@
+[package]
+name = "vmrun"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+description = "Runs an Intel HEX on ik8bvm with a GPIOR2 seed and prints cycles and the GPIOR1:GPIOR0 result"
+
+[dependencies]
+ik8bvm = { path = "../../../tools/ik8bvm" }
+
+# Standalone tool, not part of the compiler's package.
+[workspace]

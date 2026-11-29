@@ -11,8 +11,8 @@ Synopsis
 
 .. code-block:: text
 
-   ./ik8b build <file.ik> [-o <out.hex>] [-O0|-O1|-O2] [--emit <hex|ir|asm>] [--report]
-   ./ik8b run   <file.ik> [-o <out.hex>] [-O0|-O1|-O2] [--report] [<sim options>]
+   ./ik8b build <file.ik> [-o <out.hex>] [-O0|-O1|-O2|-O3] [--emit <hex|ir|asm>] [--report]
+   ./ik8b run   <file.ik> [-o <out.hex>] [-O0|-O1|-O2|-O3] [--report] [<sim options>]
    ./ik8b sim   <file.hex> --mcu <device> [<sim options>]
    ./ik8b devices
    ./ik8b info
@@ -34,12 +34,15 @@ Give the compiler a source file. The device is taken from the file's mandatory
 ``-o <out.hex>``
    Path of the Intel HEX output. Defaults to ``out.hex`` if omitted.
 
-``-O0``, ``-O1``, ``-O2``
+``-O0``, ``-O1``, ``-O2``, ``-O3``
    Optimization level. ``-O2`` (the default) runs the whole optimizer: scalar
    cleanup, whole-program inlining and the loop passes (rotation, induction
-   variable strength reduction, invariant hoisting). ``-O1`` keeps the scalar
-   cleanup only, and ``-O0`` keeps just basic constant folding. Every level goes
-   through the same register allocator.
+   variable strength reduction, invariant hoisting). ``-O3`` favours speed over
+   size: on top of ``-O2`` it fully unrolls range loops with constant bounds and
+   at most 8 iterations (when the unrolled body stays small) and inlines
+   callees up to about ten times larger than ``-O2`` does. ``-O1`` keeps the
+   scalar cleanup only, and ``-O0`` keeps just basic constant folding. Every
+   level goes through the same register allocator.
 
 ``--emit <hex|ir|asm>``
    What to produce: ``hex`` (the default) writes the Intel HEX image to ``-o``;
