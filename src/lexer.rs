@@ -286,8 +286,12 @@ impl<'a> Lexer<'a> {
             } else if c.is_alphabetic() || "$@%_".contains(c) {
                 // Identifiers: matches names, potentially including context sigils ($, %, @)
                 let mut ident = String::new();
+                // `.` and `/` only belong to bare names (module paths such as
+                // `std/uart`). After a sigil they end the name, so `$lo..$hi` and
+                // `$x/2` lex as operator expressions.
+                let sigiled = "$@%".contains(c);
                 while let Some(ch) = self.source[self.idx..].chars().next() {
-                    if ch.is_alphanumeric() || "$@%_./".contains(ch) {
+                    if ch.is_alphanumeric() || "$@%_".contains(ch) || (!sigiled && "./".contains(ch)) {
                         ident.push(ch);
                         self.idx += ch.len_utf8();
                     } else {

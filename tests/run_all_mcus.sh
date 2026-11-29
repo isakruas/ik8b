@@ -78,6 +78,7 @@ for mcu in "${MCUS[@]}"; do
             test_math_algebra) limit=60000000 ;;
             test_math_core) limit=10000000 ;;
             test_fixed_div) limit=1000000 ;;
+            test_divconst) limit=5000000 ;;
             *) limit=200000 ;;
         esac
 

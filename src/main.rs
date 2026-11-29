@@ -42,7 +42,7 @@ fn print_help(program: &str) {
     println!();
     println!("Build options (build, run):");
     println!("  -o <out.hex>           Output Intel HEX path (default: out.hex)");
-    println!("  -O0 | -O1 | -O2        Optimization level (default: -O2)");
+    println!("  -O0 | -O1 | -O2 | -O3  Optimization level (default: -O2; -O3 favours speed over size)");
     println!("  --emit <hex|ir|asm>    Output kind: hex (default), SSA ir or AVR asm");
     println!("  --report               Print a memory-usage report (SRAM_BYTES=<n> first)");
     println!();
@@ -344,7 +344,7 @@ fn parse_compile_args(args: &[String], start: usize) -> Result<CompileOpts, Stri
             "--report" => {
                 report = true;
             }
-            "-O0" | "-O1" | "-O2" => {
+            "-O0" | "-O1" | "-O2" | "-O3" => {
                 let lvl = args[idx].as_bytes()[2] - b'0';
                 codegen::mid::OPT_LEVEL.store(lvl, std::sync::atomic::Ordering::Relaxed);
             }

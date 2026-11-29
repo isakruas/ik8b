@@ -1386,6 +1386,18 @@ impl<'a> Isel<'a> {
 
     fn shift_const(&mut self, d: Unit, n: usize, k: u32, left: bool, signed: bool) {
         let (l, h) = (lo(d), hi(d));
+        // Arithmetic shift by width-1: every bit becomes the sign bit.
+        if !left && signed && n == 1 && k == 7 {
+            self.e(MI::RR(Op2::Add, l, l));
+            self.e(MI::RR(Op2::Sbc, l, l));
+            return;
+        }
+        if !left && signed && n == 2 && k == 15 {
+            self.e(MI::RR(Op2::Add, h, h));
+            self.e(MI::RR(Op2::Sbc, h, h));
+            self.e(MI::mov(l, h));
+            return;
+        }
         if n == 1 {
             if k >= 8 {
                 if !left && signed {

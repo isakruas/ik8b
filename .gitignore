@@ -49,3 +49,9 @@ Thumbs.db
 /benchmarks/suite/simavr_run
 /benchmarks/suite/results.md
 /benchmarks/suite/results.rst
+
+# Telemetry benchmark outputs
+/benchmarks/telemetry/build/
+/benchmarks/telemetry/results.md
+/benchmarks/telemetry/vmrun/target/
+/benchmarks/telemetry/vmrun/Cargo.lock

@@ -713,10 +713,14 @@ fn simplify(f: &mut IrFunction, inst: Inst, uses: &Uses, out: &mut Vec<Inst>) ->
             if let Some(c) = cr {
                 let c = wrap(c, ty);
                 match op {
-                    BinOp::Add | BinOp::Sub | BinOp::Or | BinOp::Xor | BinOp::Shl | BinOp::Shr if c == 0 => {
+                    // Identities fold only when they keep the type: `x ^ 0` typed u16 on
+                    // an i16 `x` is how the front end changes signedness.
+                    BinOp::Add | BinOp::Sub | BinOp::Or | BinOp::Xor | BinOp::Shl | BinOp::Shr
+                        if c == 0 && f.value_type(lhs) == ty =>
+                    {
                         return Action::Alias(lhs)
                     }
-                    BinOp::Mul | BinOp::Div if c == 1 => return Action::Alias(lhs),
+                    BinOp::Mul | BinOp::Div if c == 1 && f.value_type(lhs) == ty => return Action::Alias(lhs),
                     BinOp::And if c == all_ones => return Action::Alias(lhs),
                     BinOp::Mul | BinOp::And if c == 0 => return Action::Alias(rhs),
                     BinOp::Sub => {
@@ -736,6 +740,33 @@ fn simplify(f: &mut IrFunction, inst: Inst, uses: &Uses, out: &mut Vec<Inst>) ->
                     BinOp::Div if unsigned && c > 1 && (c & (c - 1)) == 0 => {
                         let k = mk(f, out, InstData::Iconst(c.trailing_zeros() as i64), f.value_type(rhs));
                         return Action::Replace(InstData::Binary { op: BinOp::Shr, lhs, rhs: k });
+                    }
+                    BinOp::Div | BinOp::Rem if !unsigned && is_plain_int(ty) && c > 1 && (c & (c - 1)) == 0 => {
+                        // Signed division by 2^k truncates toward zero. A dividend
+                        // zero-extended from a narrower type is never negative, so a plain
+                        // arithmetic shift is exact; otherwise add the bias 2^k-1 to
+                        // negative dividends first: bias = (x >> (w-1)) & (2^k-1).
+                        let kk = c.trailing_zeros() as i64;
+                        let sty = f.value_type(rhs);
+                        let nonneg = matches!(def_data(f, lhs), Some(InstData::Cast { op: CastOp::Zext, .. }));
+                        let base = if nonneg {
+                            lhs
+                        } else {
+                            let wbits = if ty.width() == Width::W16 { 16 } else { 8 };
+                            let sh = mk(f, out, InstData::Iconst(wbits - 1), sty);
+                            let sign = mk(f, out, InstData::Binary { op: BinOp::Shr, lhs, rhs: sh }, ty);
+                            let m = mk(f, out, InstData::Iconst(c - 1), sty);
+                            let bias = mk(f, out, InstData::Binary { op: BinOp::And, lhs: sign, rhs: m }, ty);
+                            mk(f, out, InstData::Binary { op: BinOp::Add, lhs, rhs: bias }, ty)
+                        };
+                        if op == BinOp::Div {
+                            let k = mk(f, out, InstData::Iconst(kk), sty);
+                            return Action::Replace(InstData::Binary { op: BinOp::Shr, lhs: base, rhs: k });
+                        }
+                        // x % 2^k == x - ((x + bias) & -2^k)
+                        let m = mk(f, out, InstData::Iconst(wrap(-c, ty)), sty);
+                        let q = mk(f, out, InstData::Binary { op: BinOp::And, lhs: base, rhs: m }, ty);
+                        return Action::Replace(InstData::Binary { op: BinOp::Sub, lhs, rhs: q });
                     }
                     BinOp::Rem if unsigned && c > 0 && (c & (c - 1)) == 0 => {
                         let k = mk(f, out, InstData::Iconst(c - 1), f.value_type(rhs));
@@ -1915,7 +1946,7 @@ fn check(f: &IrFunction, stage: &str) {
     }
 }
 
-/// Global optimization level (`-O0` .. `-O2`); 2 by default.
+/// Global optimization level (`-O0` .. `-O3`); 2 by default.
 pub static OPT_LEVEL: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(2);
 
 /// Debug knob: `IK8B_SKIP=rotate,ivs,...` disables individual passes.
@@ -2212,7 +2243,8 @@ fn inline_program(map: &mut HashMap<String, IrFunction>, names: &[String]) {
                 }
                 let g = &map[&c];
                 let single = sites.get(&c).copied().unwrap_or(0) == 1 && !pinned.contains(&c);
-                let small = inline_cost(g) <= 6;
+                // -O3 trades size for speed: inline callees up to ten times larger.
+                let small = inline_cost(g) <= if opt_level() >= 3 { 64 } else { 6 };
                 if !(single || small) || f.num_insts() > 6000 {
                     continue;
                 }

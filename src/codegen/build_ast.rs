@@ -356,12 +356,23 @@ impl<'a> Lower<'a> {
                     self.expr_ty(expr, expected)
                 }
             }
-            Expr::Call { name, .. } => self
-                .info
-                .fn_ret
-                .get(name)
-                .map(|t| IrType::from_decl(t))
-                .unwrap_or(IrType::U8),
+            Expr::Call { name, .. } => {
+                // Indirect call `@$var(...)`: the return type comes from the
+                // variable's declared `fn(...) -> R` type, not from `fn_ret`.
+                if let Some(var) = name.strip_prefix("@$") {
+                    let var = var.strip_suffix("[]").unwrap_or(var);
+                    return match self.var_decl.get(&format!("${}", var)).and_then(|d| fn_sig(d)) {
+                        Some((_, Some(r))) => IrType::from_decl(&r),
+                        Some((_, None)) => IrType::Void,
+                        None => IrType::U8,
+                    };
+                }
+                self.info
+                    .fn_ret
+                    .get(name)
+                    .map(|t| IrType::from_decl(t))
+                    .unwrap_or(IrType::U8)
+            }
         }
     }
 
@@ -516,6 +527,7 @@ impl<'a> Lower<'a> {
                     // (e.g. `ram $x: u8 = <u16>` truncates), matching assignment.
                     let v = self.lower_expr(expr, Some(it))?;
                     let v = self.coerce_to(v, it);
+                    let v = self.retype(v, it);
                     let var = self.b.intern_var(name, it);
                     self.b.def_var(var, v);
                 }
@@ -588,7 +600,8 @@ impl<'a> Lower<'a> {
         // Compound assignment: target = target <op> expr.
         let rhs = if op == "->" {
             let r = self.lower_expr(expr, Some(tty))?;
-            self.coerce_to(r, tty)
+            let r = self.coerce_to(r, tty);
+            self.retype(r, tty)
         } else {
             let cur = self.lower_expr(target, Some(tty))?;
             let cur = self.coerce_to(cur, tty);
@@ -751,6 +764,29 @@ impl<'a> Lower<'a> {
         self.var_decl.insert(var_name.to_string(), "u16".to_string());
         let var = self.b.intern_var(var_name, ity);
 
+        // -O3: fully unroll short loops with constant bounds and a small body.
+        if let Some((lo, hi)) = self.unroll_bounds(start, end, body) {
+            self.loop_depth += 1;
+            for k in lo..hi {
+                let kv = self.b.iconst(k, ity);
+                self.b.def_var(var, kv);
+                let r = self.lower_block(body);
+                if r.is_err() {
+                    self.loop_depth -= 1;
+                    return r;
+                }
+                if self.b.is_filled(self.b.current_block()) {
+                    // The body returned unconditionally: later iterations never run.
+                    let dead = self.b.create_block();
+                    self.b.seal_block(dead);
+                    self.b.switch_to_block(dead);
+                    break;
+                }
+            }
+            self.loop_depth -= 1;
+            return Ok(());
+        }
+
         let s = self.lower_expr(start, Some(ity))?;
         let s = self.coerce_to(s, ity);
         self.b.def_var(var, s);
@@ -788,6 +824,54 @@ impl<'a> Lower<'a> {
         self.b.seal_block(exit);
         self.b.switch_to_block(exit);
         Ok(())
+    }
+
+    /// Constant bounds of a range loop worth unrolling at `-O3`: at most
+    /// `UNROLL_MAX_TRIPS` iterations, no nested loop, and a body small enough that
+    /// the unrolled copy stays under `UNROLL_MAX_STMTS` statements.
+    fn unroll_bounds(&self, start: &Expr, end: &Expr, body: &[Stmt]) -> Option<(i64, i64)> {
+        const UNROLL_MAX_TRIPS: i64 = 8;
+        const UNROLL_MAX_STMTS: i64 = 64;
+        if super::mid::OPT_LEVEL.load(std::sync::atomic::Ordering::Relaxed) < 3 {
+            return None;
+        }
+        let (Expr::Literal(lo), Expr::Literal(hi)) = (start, end) else { return None };
+        let (lo, hi) = (*lo as i64, *hi as i64);
+        if hi <= lo || hi - lo > UNROLL_MAX_TRIPS || lo < 0 {
+            return None;
+        }
+        fn count(stmts: &[Stmt]) -> Option<i64> {
+            let mut n = 0;
+            for st in stmts {
+                n += match st {
+                    Stmt::LoopRange { .. } | Stmt::LoopInfinite { .. } => return None,
+                    Stmt::Line(_) => 0,
+                    Stmt::Conditional { then_block, else_block, .. } => {
+                        1 + count(then_block)? + match else_block {
+                            Some(e) => count(e)?,
+                            None => 0,
+                        }
+                    }
+                    Stmt::Switch { cases, default, .. } => {
+                        let mut c = 1;
+                        for (_, b) in cases {
+                            c += count(b)?;
+                        }
+                        if let Some(d) = default {
+                            c += count(d)?;
+                        }
+                        c
+                    }
+                    _ => 1,
+                };
+            }
+            Some(n)
+        }
+        let n = count(body)?;
+        if n * (hi - lo) > UNROLL_MAX_STMTS {
+            return None;
+        }
+        Some((lo, hi))
     }
 
     fn lower_loop_infinite(&mut self, body: &[Stmt]) -> Result<(), String> {
@@ -1321,6 +1405,24 @@ impl<'a> Lower<'a> {
     /// binary op or comparison whose operands must share a width (e.g. a u16 loop
     /// induction variable compared against a u8 bound). Widening sign-extends signed
     /// sources and zero-extends unsigned ones; narrowing truncates.
+    /// Gives a same-width value the signedness of the location it is stored in, so a
+    /// later widening, comparison or division sees the declared type (an `i8`
+    /// expression stored in a `u8` variable zero-extends afterwards, not sign-extends).
+    fn retype(&mut self, v: Value, ty: IrType) -> Value {
+        let vt = self.b.f.value_type(v);
+        let plain = |t: IrType| matches!(t, IrType::Int { frac: 0, .. });
+        if vt == ty || !plain(vt) || !plain(ty) || vt.width() != ty.width() {
+            return v;
+        }
+        if ty.width() == Width::W8 {
+            let w = self.b.cast(CastOp::Zext, v, IrType::U16);
+            self.b.cast(CastOp::Trunc, w, ty)
+        } else {
+            let z = self.b.iconst(0, ty);
+            self.b.binary(BinOp::Xor, v, z, ty)
+        }
+    }
+
     fn coerce_to(&mut self, v: Value, ty: IrType) -> Value {
         let vt = self.b.f.value_type(v);
         if vt.width() == ty.width() {
@@ -1346,12 +1448,42 @@ impl<'a> Lower<'a> {
 
         // Indirect call: `@$var(...)` carries the callee variable in the name.
         if let Some(var) = name.strip_prefix("@$") {
+            // `@$table[]` carries the element index as its first argument.
+            let (var, indexed) = match var.strip_suffix("[]") {
+                Some(v) => (v, true),
+                None => (var, false),
+            };
             let vname = format!("${}", var);
-            let ptr = self.lower_var_ref(&vname)?;
+            let (ptr, args) = if indexed {
+                let elem = Expr::BinOp {
+                    left: Box::new(Expr::VarRef(vname.clone())),
+                    op: "[]".to_string(),
+                    right: Box::new(args[0].clone()),
+                };
+                (self.lower_expr(&elem, Some(IrType::Ptr { space: Space::Flash }))?, &args[1..])
+            } else {
+                (self.lower_var_ref(&vname)?, &args[..])
+            };
+            // Coerce each argument to the parameter type of the `fn(...)` type.
+            let ptys: Vec<IrType> = self
+                .var_decl
+                .get(&vname)
+                .and_then(|d| fn_sig(d))
+                .map(|(p, _)| p.iter().map(|t| IrType::from_decl(t)).collect())
+                .unwrap_or_default();
             let mut avals = Vec::with_capacity(args.len());
-            for a in args {
-                let aty = self.expr_ty(a, None);
-                avals.push(self.lower_expr(a, Some(aty))?);
+            for (i, a) in args.iter().enumerate() {
+                let v = match ptys.get(i) {
+                    Some(&pty) => {
+                        let v = self.lower_expr(a, Some(pty))?;
+                        self.coerce_to(v, pty)
+                    }
+                    None => {
+                        let aty = self.expr_ty(a, None);
+                        self.lower_expr(a, Some(aty))?
+                    }
+                };
+                avals.push(v);
             }
             return Ok(self.b.call_indirect(ptr, avals, ret));
         }
@@ -1860,4 +1992,31 @@ fn join_ty(a: IrType, b: IrType) -> IrType {
         signed,
         frac,
     }
+}
+
+/// Splits a canonical function-pointer type `fn(T1,T2)->R` into its parameter
+/// type strings and optional return type (array suffixes are ignored).
+fn fn_sig(decl: &str) -> Option<(Vec<String>, Option<String>)> {
+    let rest = decl.trim().strip_prefix("fn(")?;
+    let (mut depth, mut cur, mut params, mut end) = (0i32, String::new(), Vec::new(), None);
+    for (i, ch) in rest.char_indices() {
+        match ch {
+            '(' => { depth += 1; cur.push(ch); }
+            ')' if depth == 0 => { end = Some(i); break; }
+            ')' => { depth -= 1; cur.push(ch); }
+            ',' if depth == 0 => { params.push(cur.trim().to_string()); cur.clear(); }
+            _ => cur.push(ch),
+        }
+    }
+    let end = end?;
+    if !cur.trim().is_empty() { params.push(cur.trim().to_string()); }
+    let tail = rest[end + 1..].trim();
+    let ret = tail.strip_prefix("->").map(|r| {
+        let r = r.trim();
+        match r.rfind('[') {
+            Some(k) if r.ends_with(']') => r[..k].trim().to_string(),
+            _ => r.to_string(),
+        }
+    });
+    Some((params, ret))
 }
