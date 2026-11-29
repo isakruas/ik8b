@@ -44,3 +44,8 @@ Thumbs.db
 *.swp
 *.swo
 *~
+
+# Benchmark suite outputs
+/benchmarks/suite/simavr_run
+/benchmarks/suite/results.md
+/benchmarks/suite/results.rst
