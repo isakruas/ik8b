@@ -2,3 +2,5 @@ build/
 ikfuzz-reduced/
 __pycache__/
 ikfuzz-emi/
+ikfuzz-out/
+ikfuzz-exhaustive/
