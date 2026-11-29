@@ -7,10 +7,6 @@ every answer to agree. It also checks the standard library against C, runs
 ik8bvm against simavr instruction by instruction, and enumerates every 8-bit
 operator exhaustively.
 
-Testing finds bugs; it does not prove their absence. Absolute guarantees would
-need a formally verified compiler. ikfuzz is built to make the remaining bugs
-as hard to hide as practical.
-
 ## Requirements
 
 - Python 3.9 or later (standard library only)
