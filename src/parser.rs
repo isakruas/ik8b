@@ -1038,14 +1038,29 @@ impl Parser {
                 let name_str = name.clone();
                 self.consume(None)?;
                 if name_str.starts_with('@') {
-                    if let Some(next_tok) = self.peek(0) {
+                    if let Some(next_tok) = self.peek(0).cloned() {
                         if !self.can_take_infix_here() {
                             return Ok(Expr::VarRef(name_str));
                         }
                         if let TokenKind::Symbol(ref sym) = next_tok.kind {
+                            // `@$table[i](args)`: indirect call through an element of a
+                            // function-pointer array. Encoded as a call named `@$table[]`
+                            // whose first argument is the index expression.
+                            let mut name_str = name_str.clone();
+                            let mut index_arg = None;
+                            if sym == "[" && name_str.starts_with("@$") {
+                                self.consume(Some(TokenKind::Symbol("[".to_string())))?;
+                                index_arg = Some(self.parse_expr()?);
+                                self.consume(Some(TokenKind::Symbol("]".to_string())))?;
+                                name_str.push_str("[]");
+                                if !matches!(self.peek(0).map(|t| &t.kind), Some(TokenKind::Symbol(s)) if s == "(") {
+                                    return Err(format!("Expected '(' after '{}' at line {}", name_str, tok.line));
+                                }
+                            }
+                            let sym = if index_arg.is_some() { "(".to_string() } else { sym.clone() };
                             if sym == "(" {
                                 self.consume(Some(TokenKind::Symbol("(".to_string())))?;
-                                let mut args = Vec::new();
+                                let mut args: Vec<Expr> = index_arg.into_iter().collect();
                                 while let Some(t) = self.peek(0) {
                                     if let TokenKind::Symbol(ref s) = t.kind {
                                         if s == ")" {
