@@ -834,3 +834,63 @@ mod icf_tests {
         assert!(!dropped.contains("@b"), "address-taken function must not fold");
     }
 }
+
+#[cfg(test)]
+mod burn_tests {
+    use crate::codegen::{resolve_labels_for, CodeGenerator};
+    use crate::{devices, lexer, parser};
+
+    /// Cycles a program takes on the simulator from reset until it halts.
+    fn cycles(src: &str) -> u64 {
+        let toks = lexer::Lexer::new(src).tokenize().unwrap();
+        let mut p = parser::Parser::new(toks);
+        let ast = p.parse().unwrap();
+        let dev = devices::lookup_device(p.active_target.trim()).unwrap();
+        let mut cg = CodeGenerator::new();
+        cg.target_core = dev.core.clone();
+        cg.set_sram_start(dev.sram_start);
+        cg.set_device_name(dev.name);
+        let insts = cg.compile(&ast).unwrap();
+        let words = resolve_labels_for(&insts, 0, dev.flash_size / 2).unwrap();
+        let vd = ik8bvm::devices::AVR_DEVICE_TABLE.iter().find(|d| d.name == dev.name).unwrap();
+        let mut vm = ik8bvm::core::AvrVm::new(
+            dev.name.to_string(),
+            vd.core,
+            dev.flash_size,
+            dev.sram_size,
+            dev.eeprom_size,
+            dev.sram_start as u32,
+        );
+        vm.sp = vd.ram_end as u16;
+        for (i, w) in words.iter().enumerate() {
+            vm.flash[2 * i] = (*w & 0xFF) as u8;
+            vm.flash[2 * i + 1] = (*w >> 8) as u8;
+        }
+        let mut n = 0u64;
+        while vm.running && n < 10_000_000 {
+            vm.step();
+            n += 1;
+        }
+        assert!(!vm.running, "program did not halt");
+        vm.cycles
+    }
+
+    #[test]
+    fn burn_with_a_variable_counts_4_cycle_iterations_after_folding() {
+        // `$n` folds to the constant 1000 once `@spin` is inlined; the call must
+        // still run 1000 iterations of the 4-cycle loop, not burn 1000 cycles.
+        let base = cycles("target atmega328p\n@main {\n}\n");
+        let spun = cycles(
+            "target atmega328p\n@spin($k: u16) {\n    ram imut $n: u16 = $k * 2\n    @burn($n)\n}\n@main {\n    @spin(500)\n}\n",
+        );
+        let spent = spun - base;
+        assert!((4000..4100).contains(&spent), "@burn($n) with $n = 1000 spent {} cycles", spent);
+    }
+
+    #[test]
+    fn burn_with_a_literal_is_a_cycle_count() {
+        let base = cycles("target atmega328p\n@main {\n}\n");
+        let spun = cycles("target atmega328p\n@main {\n    @burn(1000)\n}\n");
+        assert_eq!(spun - base, 1000);
+    }
+}

@@ -2050,6 +2050,14 @@ impl<'a> Lower<'a> {
             let v = self.coerce_to(v, aty);
             avals.push(v);
         }
+        // `@burn(N)` has two meanings chosen by the *source* form of its operand:
+        // a literal is a cycle count, anything else an iteration count of a
+        // 4-cycle loop. The optimizer may fold a variable operand into a constant
+        // (e.g. after inlining), so the choice is fixed here, before any pass
+        // runs, by lowering the non-literal form to the internal `@burn_loop`.
+        if name == "@burn" && !matches!(args.first(), Some(Expr::Literal(_))) {
+            return Ok(self.b.call("@burn_loop".to_string(), avals, ret));
+        }
         Ok(self.b.call(name.clone(), avals, ret))
     }
 }
