@@ -169,7 +169,7 @@ The single initialiser fills every element:
    ram mut $buf: u8[5] = 0      # five zeroed bytes
    10 -> $buf[0]
    20 -> $buf[1]
-   ram imut $first: u8 = $buf[0]
+   ram mut $first: u8 = $buf[0]
 
    ram imut $i: u8 = 1
    $buf[$i] -> $first           # dynamic indexing is allowed

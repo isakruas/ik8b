@@ -188,10 +188,11 @@ the intent explicitly and never warn:
 
      ram imut $lo: u8 = $w          # explicit: the u8 is written right here
 
-* **A mask or shift that provably fits the target width**::
+* **A mask, division or remainder whose result provably fits the target
+  width**::
 
      $w & 0xFF -> $n                # low byte, explicit
-     $w >> 8 -> $n                  # high byte, explicit
+     $w / 256 -> $n                 # high byte, explicit
      $w % 10 -> $n                  # remainder < 10, fits
 
 Deliberate truncation (e.g. sending the low byte of a 16-bit baud divisor to a

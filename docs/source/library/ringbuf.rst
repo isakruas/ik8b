@@ -65,23 +65,28 @@ Operations
 Example
 =======
 
+The state lives in file-scope variables. A file-scope name cannot be reused by
+any parameter, including the parameters of the imported ``@ringbuf_*``
+functions (``$buf``, ``$head``, ``$tail``, ``$count``), so the example uses
+other names. See :ref:`file-scope variables <file-scope-variables>`.
+
 .. code-block:: text
 
    import std/ringbuf
 
-   ram mut $buf:   u8[16] = 0        # the storage (capacity 16)
-   ram mut $head:  u8 = 0            # write index   (book-keeping you own)
-   ram mut $tail:  u8 = 0            # read index
-   ram mut $count: u8 = 0            # how many bytes are currently stored
+   ram mut $rx_buf:   u8[16] = 0     # the storage (capacity 16)
+   ram mut $rx_head:  u8 = 0         # write index   (book-keeping you own)
+   ram mut $rx_tail:  u8 = 0         # read index
+   ram mut $rx_count: u8 = 0         # how many bytes are currently stored
 
    @main {
-       @ringbuf_init(&$buf[0], &$head, &$tail, &$count)   # zero head/tail/count
+       @ringbuf_init(&$rx_buf[0], &$rx_head, &$rx_tail, &$rx_count)   # zero head/tail/count
 
-       @ringbuf_push(&$buf[0], &$head, &$count, 16, 65)   # enqueue 'A' (65)
-       @ringbuf_push(&$buf[0], &$head, &$count, 16, 66)   # enqueue 'B' (66)
+       @ringbuf_push(&$rx_buf[0], &$rx_head, &$rx_count, 16, 65)   # enqueue 'A' (65)
+       @ringbuf_push(&$rx_buf[0], &$rx_head, &$rx_count, 16, 66)   # enqueue 'B' (66)
 
-       ? @ringbuf_empty(&$count) == 0 {                   # anything to read?
-           ram imut $c: u8 = @ringbuf_pop(&$buf[0], &$tail, &$count, 16)  # dequeue oldest -> 'A'
+       ? @ringbuf_empty(&$rx_count) == 0 {                   # anything to read?
+           ram imut $c: u8 = @ringbuf_pop(&$rx_buf[0], &$rx_tail, &$rx_count, 16)  # dequeue oldest -> 'A'
        }
        loop * { }
    }
